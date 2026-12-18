@@ -14,6 +14,11 @@ Every claim below is marked with where it comes from:
 
 Nothing in this document has been run on a GPU yet.
 
+> **Read section 7 first.** A sweep of issues, pull requests and model-hub posts, finished after
+> sections 1 to 6 were written, found that other people already run this model on four Sparks.
+> Their reports agree with the analysis below and change the plan from "port it" to "adopt a
+> recipe and adapt it to a ring".
+
 ## 1. The target
 
 Four DGX Sparks. Each has one GB10 chip (CUDA compute capability 12.1, "SM121"), 128 GB of
@@ -213,6 +218,38 @@ DeepSeek's 552B fit. Mistral 5 Flash at 60 GiB per Spark should run on the stock
 6. **Licence.** Mistral 5 Ecosystem Open-Weight License: fine for internal use; a hosted service
    for third parties, or a licensee above $1B revenue, needs an agreement with Mistral.
 
-## 7. Community state
+## 7. Community state (sweep finished 2026-12-18, after sections 1 to 6)
 
-See `2026-12-18-community-sweep.md`.
+Full list with a URL per claim: `2026-12-18-community-sweep.md`. Every number is self-reported
+by its author. Three claims were re-checked directly: upstream PR #75326 is merged, and the two
+recipe repos below exist with the files described.
+
+- **Upstream vLLM merged the model on 2026-12-18** (vllm-project/vllm#75326). Upstream `main`
+  needs one line changed for SM12x (the sparse-attention capability check) and
+  `--moe-backend humming`.
+- **At least four people report Flash on four Sparks at tensor-parallel 4.** Stock speed for
+  one user is 24 to 37 tok/s, which matches the ceiling estimated in section 2. Tuned recipes
+  report 43 to 57 tok/s, from exactly the two levers named above: an 8-bit trunk converted at
+  load, and a one-shot RDMA all-reduce in place of NCCL for small messages.
+- **Two published recipes, both Apache-2.0:**
+  - `willyb23/NemoChonk-Flash-422B-four-DGX-Spark-vLLM` (Hugging Face): upstream vLLM nightly
+    plus 13 Python-only patches. 43 to 44 tok/s for one user, 179 tok/s total at 16. GSM8K on
+    all 1,319 questions: 97.42% against 97.65% at Mistral's precision.
+  - `tonyd2wild/Mistral5-NemoChonk-Flash-4x-DGX-Spark` (GitHub): Mistral's fork plus changes.
+    55 tok/s for one user; accuracy checked on 50 questions only.
+- **Both assume a switch**: one fabric port and one address per Spark, every Spark reaching
+  every other. Our Sparks are a ring with no switch. No published recipe covers a ring.
+- **Corrections to sections 3 and 6:**
+  - The fused all-reduce does not stay off by itself on SM121. Its gate passes and it then
+    crashes at start-up; set `VLLM_MISTRAL_FUSED_AR_WIDE_RESIDUAL=0`.
+  - Memory is tighter than section 2 suggests: 61 to 64 GiB of weights per Spark and, in one
+    report, only 8 to 10 GiB free at 1M context. Another reports 26 to 30 GB free with a
+    16 GiB KV cache.
+  - `--dtype bfloat16` must be given, or the dtype is inferred as float32.
+  - Heat: one recipe saw 89 °C under four requests until busy-waiting helper threads were moved
+    to the efficient cores.
+- **Abliterated copies in Mistral's native format exist** and should load unchanged, for example
+  `mrfakename/NemoChonk-Flash-422B-A24B-Preview-abliterated`. Not evaluated here.
+
+**What is left that nobody has published: the switchless ring.** That, and independent
+measurement of the tuned recipes, is where this repo can add something.
