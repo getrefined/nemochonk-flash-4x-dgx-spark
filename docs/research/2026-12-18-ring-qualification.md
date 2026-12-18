@@ -108,3 +108,23 @@ One request each, temperature 0, through the OpenAI-compatible endpoint:
 - **Vision:** a generated 96x96 image, red left and blue right, described correctly.
 
 These show the paths work. They are not a quality measurement.
+
+## Quality baseline and its noise floor (same day)
+
+`tools/logprob_capture.py` scores six fixed prompts (prose, code, tool-call JSON, arithmetic,
+French, a dialogue; 796 positions) with `prompt_logprobs=20`, so the engine reports its
+distribution at every position of text it was given. No sampling is involved.
+`tools/logprob_compare.py` compares two captures. The captures are in `data/baseline/`:
+BF16 trunk and head, MXFP4 experts as shipped. The draft model was loaded but takes no part
+in scoring a prompt.
+
+**Two captures from the same running engine do not match exactly:**
+
+| | Top-1 agreement | NLL change (nats/token) | KL over top 20 | Largest change in a log-probability |
+|---|---|---|---|---|
+| Same engine, run twice | 98.49% | -0.0006 | 0.0011 | 0.68 |
+
+So the engine is not deterministic from run to run on this hardware, even at temperature 0.
+The cause is not yet identified. The practical consequence: this table is the noise floor.
+A speed change counts as lossy only if it moves these figures clearly beyond it, and a
+"bit-identical" check is not available as a test.
