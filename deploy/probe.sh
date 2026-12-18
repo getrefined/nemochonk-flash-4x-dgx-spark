@@ -12,7 +12,7 @@ pids=()
 for ((r = 0; r < N; r++)); do
   scp -q "$HERE/../tools/probe_collectives.py" "${NODE_SSH[$r]}:$STATE_DIR/probe_collectives.py"
   on "$r" "mkdir -p $STATE_DIR/logs; docker rm -f m5f-probe >/dev/null 2>&1; timeout 600 docker run --rm --name m5f-probe \
-    --gpus all --network host --device /dev/infiniband --cap-add IPC_LOCK --ulimit memlock=-1 --memory 16g \
+    --gpus all --network host --device /dev/infiniband --cap-add IPC_LOCK --ulimit memlock=-1 --shm-size 4g --memory 16g \
     $(ring_env "$r") -v $STATE_DIR/probe_collectives.py:/probe.py:ro --entrypoint python3 $IMAGE \
     /probe.py --rank $r --world-size $N --master-addr ${NODE_CONTROL_IP[0]} --master-port $MASTER_PORT $* \
     > $STATE_DIR/logs/probe-rank$r-$TAG.log 2>&1" &

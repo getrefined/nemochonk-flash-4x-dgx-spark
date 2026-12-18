@@ -6,7 +6,7 @@ source "$SITE"
 N=${#NODE_SSH[@]}
 [ "$N" = 4 ] || { echo "this ring profile is for four nodes" >&2; exit 2; }
 CHANNELS=${CHANNELS:-4}
-PROFILE=${PROFILE:-graph}   # graph: one NCCL device per port, channels pinned by a graph file
+PROFILE=${PROFILE:-merged}  # graph: one NCCL device per port, channels pinned by a graph file
                             # merged: NCCL's merged devices, as sparknet renders for a ring
 
 on() { local r=$1; shift; ssh -n -o BatchMode=yes "${NODE_SSH[$r]}" "$@"; }
