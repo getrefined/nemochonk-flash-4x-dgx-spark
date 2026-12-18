@@ -197,7 +197,7 @@ DeepSeek's 552B fit. Mistral 5 Flash at 60 GiB per Spark should run on the stock
 | B. A (as base), then replace hot paths with SM12x kernels and an 8-bit trunk | **Recommended follow-on.** Where the speed is; each step is measurable against A |
 | C. Our own engine from scratch, pico style | Not now. GDP, sparse attention with an indexer, wide residual, latent MoE, MTP and vision are months of work before the first token. Revisit only if profiling of B shows the vLLM frame itself is the limit |
 | D. Pipeline parallelism (a quarter of the layers per Spark) | No for interactive use: no all-reduces, but one user's token crosses all four Sparks in series, about four times slower. Possible later for batch throughput; unvalidated upstream |
-| E. llama.cpp / GGUF | No. The architecture is not implemented there, and its multi-host mode is slow |
+| E. llama.cpp / GGUF | No. Support merged on 2026-12-17 (ggml-org/llama.cpp#35028), so this row's first reason was wrong when written; the remaining reason stands: its multi-host mode is slow, and 241 GiB does not fit one Spark |
 | F. EXL3 / TensorFold | No. Needs an architecture port and a re-quantisation of 422B parameters that are already 4-bit where it matters |
 | G. Three Sparks | No. Head counts (40, 32, 8) do not divide by 3 |
 
