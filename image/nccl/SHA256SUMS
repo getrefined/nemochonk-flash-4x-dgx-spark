@@ -1,0 +1,4 @@
+82f5eeefe93b0318c07ded07ead546f346776e0e91bbffc5077fde4d6aa41402  0001-net_ib-Order-CTS-nreqs-load-after-the-idx-check.patch
+cc8dd0f43cdd1ed4b4bb5d137289e3380e5af18d9a647fcc31945ab98a3838bb  0002-Balance-final-switchless-ring-channels-across-both-d.patch
+7a99ab5e625f4799a73cf5bd79091c2ddea8c58553c255eed46edc7cf8bb68f7  0003-Expose-fine-channel-allocation-and-balance-partial-s.patch
+8291d6484352145da1ce2e5a5b8ebac2ce78e467d3d8cf5450ab9e8993087600  0004-Retain-balanced-lanes-by-sizing-tiny-ring-thread-blo.patch
