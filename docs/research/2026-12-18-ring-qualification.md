@@ -57,3 +57,19 @@ rerun might move):
 - Docker's default 64 MB `/dev/shm` is too small for NCCL (`--shm-size 4g`, or `--ipc host`).
 - `ssh` between the Sparks is only set up from the first node, so images and weights are
   distributed from there.
+
+## First boot, stage 2 (same day)
+
+`deploy/serve.sh` with its defaults: reference path, 128K context, 8 GiB KV cache, four
+sequences, merged NCCL profile with four channels.
+
+- Ready 219 s after start. Weights load in 100 to 120 s per rank from local NVMe, 60.75 GiB
+  per Spark; about 40 GiB stays free.
+- Expert kernel: Humming, "indexed gemm". Sparse-attention top-k backend: "persistent".
+- One user, 700 generated tokens, temperature 0, streamed, two runs: 0.19 to 0.24 s to first
+  token, 17.6 and 17.7 tokens/s. No draft model, so this is also steps per second.
+- A first sanity prompt (arithmetic and a capital city) was answered correctly, with reasoning.
+- Rank 0's chip reached 81 C under this light load with the thread-pinning script not yet run.
+
+Not yet done: quality baseline, vision, tool calls, long context, concurrency, speculative
+decoding.

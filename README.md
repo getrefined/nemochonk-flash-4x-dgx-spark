@@ -3,7 +3,11 @@
 Mistral 5 Flash (`mistralai/NemoChonk-Flash-422B-A24B-Preview`, 422B total / 24B active) on four
 NVIDIA DGX Sparks.
 
-**Status (2026-12-18): research and design. Nothing has run on a GPU yet.**
+**Status (2026-12-18): it runs.** The model serves from four Sparks cabled in a ring, on the
+reference path (Mistral's weights as shipped, BF16 trunk, no speculative decoding): 17.7 tokens/s
+for one user, 0.2 s to first token, 219 s from start to ready, 60.75 GiB of weights per Spark.
+Quality is not yet measured, and nothing has been tuned. See
+[ring qualification](docs/research/2026-12-18-ring-qualification.md).
 
 Mistral's reference engine, a vLLM fork, supports datacenter Blackwell (SM100/SM103) and Hopper
 (SM90). A DGX Spark's GB10 is SM121 and is not on that list. This repo is the work to close
@@ -19,6 +23,9 @@ that gap and to run the model tensor-parallel across four Sparks cabled in a rin
 
 - `docs/research/`: findings, each claim marked with its source.
 - `docs/specs/`: designs.
+- `image/`: the serving image (official vLLM nightly, compatibility patches, rebuilt NCCL).
+- `deploy/`: ring test, start / stop / status, cooling; a site file describes the cabling.
+- `tools/probe_collectives.py`: weight-free test of the ring.
 - `tools/tensor_inventory.py`: lists a checkpoint's tensors from its safetensors headers,
   without downloading the weights.
 - `data/`: the model's `params.json` and tensor inventory at the pinned revision.

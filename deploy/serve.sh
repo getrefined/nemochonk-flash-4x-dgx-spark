@@ -11,7 +11,7 @@ set -uo pipefail
 source "$(dirname "$(readlink -f "$0")")/lib.sh"
 NAME=m5f; MIN_FREE_GIB=${MIN_FREE_GIB:-10}
 case "${1:-start}" in
-  stop) for ((r = 0; r < N; r++)); do on "$r" "docker rm -f $NAME >/dev/null 2>&1; pkill -f m5f-guard >/dev/null 2>&1; echo \"rank $r stopped\"" & done; wait; exit 0 ;;
+  stop) for ((r = 0; r < N; r++)); do on "$r" "docker rm -f $NAME >/dev/null 2>&1; kill \$(cat $STATE_DIR/guard.pid 2>/dev/null) 2>/dev/null; echo \"rank $r stopped\"" & done; wait; exit 0 ;;
   status)
     for ((r = 0; r < N; r++)); do
       on "$r" "echo \"rank $r: \$(docker inspect -f '{{.State.Status}}' $NAME 2>/dev/null || echo absent), \$(awk '/MemAvailable/{print int(\$2/1048576)}' /proc/meminfo) GiB free, \$(tail -1 $STATE_DIR/guard.log 2>/dev/null)\""
@@ -27,7 +27,7 @@ for r in 3 2 1 0; do
   API="--headless"; ENVF=""
   [ "$r" != 0 ] || { API="--host ${NODE_CONTROL_IP[0]} --port $API_PORT"; ENVF="--env-file $STATE_DIR/api.env"; }
   on "$r" "set -e; [ -f $MODEL_DIR/params.json ] || { echo 'rank $r: no checkpoint at $MODEL_DIR'; exit 1; }
-    docker rm -f $NAME >/dev/null 2>&1 || true; pkill -f m5f-guard >/dev/null 2>&1 || true; mkdir -p $STATE_DIR/cache $STATE_DIR/logs
+    docker rm -f $NAME >/dev/null 2>&1 || true; kill \$(cat $STATE_DIR/guard.pid 2>/dev/null) 2>/dev/null || true; mkdir -p $STATE_DIR/cache $STATE_DIR/logs
     # The guard: CPU and GPU share one memory here, and a Spark that runs out stops answering even ssh.
     # While the engine loads it also evicts the page cache the loader fills; the engine is killed below $MIN_FREE_GIB GiB.
     cat > $STATE_DIR/m5f-guard.sh <<'G'
@@ -47,6 +47,7 @@ done
 G
     chmod +x $STATE_DIR/m5f-guard.sh; : > $STATE_DIR/logs/mem.log
     setsid nohup $STATE_DIR/m5f-guard.sh >/dev/null 2>&1 < /dev/null &
+    echo \$! > $STATE_DIR/guard.pid
     docker run -d --name $NAME --gpus all --network host --ipc host --device /dev/infiniband --cap-add IPC_LOCK \
       --ulimit memlock=-1 --ulimit stack=67108864 --ulimit nofile=1048576:1048576 \
       -v $MODEL_DIR:/model:ro -v $STATE_DIR/cache:/cache $ENVF \
