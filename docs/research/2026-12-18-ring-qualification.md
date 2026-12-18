@@ -73,3 +73,26 @@ sequences, merged NCCL profile with four channels.
 
 Not yet done: quality baseline, vision, tool calls, long context, concurrency, speculative
 decoding.
+
+## Speed, first measurements (same day, nothing tuned)
+
+`tools/speed.py`-style streamed runs from the head node, temperature 0, distinct prompts,
+500 to 600 generated tokens each. One run per row unless stated.
+
+| Setting | Users | Total tokens/s | Per user (median) | First token |
+|---|---|---|---|---|
+| Reference path, no draft model | 1 | 17.5 (three runs: 17.5 to 17.7) | 17.6 | 0.2 s |
+| Reference path, no draft model | 4 | 54.9 | 14.1 | 1.0 s |
+| Draft model on, 3 tokens | 1 | 25.2 and 26.2 (two runs) | 26.5 | 0.3 s |
+| Draft model on, 3 tokens | 4 | 75.7 | 20.7 | 0.7 s |
+| Draft model on, 3 tokens | 8 | 118.3 | 15.9 | 1.0 s |
+| Draft model on, 3 tokens | 16 | 183.6 | 12.5 | 1.1 s |
+
+The engine reports a mean acceptance length of 2.3 to 2.5 tokens per step (per-position
+acceptance about 0.70, 0.47, 0.29). So with the draft model on, one user runs at about 10.5
+steps a second against 17.5 without it: **a step with the draft model costs about 65% more
+than a plain step**, and the net gain is 1.5x, not 2.4x. That overhead is the first thing to
+profile. The published recipe quantises the draft model's output head for this reason.
+
+Helper-thread pinning (`deploy/cool.sh`) did not change speed. The head node's chip read
+83 C straight after a single-user run with pinning applied; the other three 64 to 65 C.
