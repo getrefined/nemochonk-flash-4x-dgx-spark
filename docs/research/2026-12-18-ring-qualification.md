@@ -96,3 +96,15 @@ profile. The published recipe quantises the draft model's output head for this r
 
 Helper-thread pinning (`deploy/cool.sh`) did not change speed. The head node's chip read
 83 C straight after a single-user run with pinning applied; the other three 64 to 65 C.
+
+## Functional checks (same day, draft model on)
+
+One request each, temperature 0, through the OpenAI-compatible endpoint:
+
+- **Tool call:** a well-formed `get_weather` call with valid JSON arguments, then a correct
+  answer from the tool result on the next turn.
+- **Reasoning effort:** `low`, `high` and `max` all answer the bat-and-ball question correctly
+  (0.05), with 239, 501 and 611 characters of reasoning.
+- **Vision:** a generated 96x96 image, red left and blue right, described correctly.
+
+These show the paths work. They are not a quality measurement.
