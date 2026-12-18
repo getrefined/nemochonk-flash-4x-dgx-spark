@@ -90,6 +90,16 @@ token, or up to four with MTP when the drafts are accepted; each MTP draft re-re
 until per-layer overheads are tuned. Under concurrency the same reads are shared by the whole
 batch, so total throughput scales well past the one-user figure.
 
+> **Corrections after review (2026-12-18).**
+> - The 8-bit and 4-bit rows above also quantise the output head. Reports on the fork (issue
+>   #20) say quantising the target head triples the NLL delta and breaks tool-call JSON, so the
+>   head should stay BF16. With an 8-bit trunk and a BF16 head a step reads 19.16 GiB (0.61).
+> - The ceiling is per step and for one position. Published stock figures of 24 to 37 tok/s
+>   were measured with 3-token MTP at about 2.9 tokens accepted per step, which is only 8 to 13
+>   steps a second: **two to three times below this ceiling, not a match for it.** The gap is
+>   MTP's extra positions (each routes to its own experts), the drafter's own reads, and
+>   all-reduce latency. Profile before assuming the trunk is the first thing to fix.
+
 Mistral trained the model at MXFP8 precision (model card, "Model Provenance"), and the Nano
 sibling ships with an MXFP8 trunk, so an 8-bit trunk is likely close to lossless. That needs
 measuring, not assuming.
@@ -141,6 +151,10 @@ MX-scaled weights when `sm_version >= 120`, and its device check is "capability 
 Humming also implements the model's clamped squared-ReLU activation (the fork added it), but
 only when `moe_backend == "humming"`, which the fork sets only on SM90. Sending SM12x down the
 SM90 branch is a change of a few lines in `moe.py` and `mxfp4_routed_experts.py`. **[untested]**
+
+Correction after review: people who ran this on SM120 and SM121 report Humming choosing 4-bit
+weights with **BF16 activations** (`w=float4e2m1, a=none`), not MXFP8 activations. The
+`sm_version >= 120` branch read above is not what gets selected for these experts in practice.
 
 ### Upstream already has SM12x-native kernels the fork does not use **[code]**
 
@@ -228,7 +242,8 @@ recipe repos below exist with the files described.
   needs one line changed for SM12x (the sparse-attention capability check) and
   `--moe-backend humming`.
 - **At least four people report Flash on four Sparks at tensor-parallel 4.** Stock speed for
-  one user is 24 to 37 tok/s, which matches the ceiling estimated in section 2. Tuned recipes
+  one user is 24 to 37 tok/s with MTP on, which is two to three times below the per-step
+  ceiling in section 2 (see the correction there). Tuned recipes
   report 43 to 57 tok/s, from exactly the two levers named above: an 8-bit trunk converted at
   load, and a one-shot RDMA all-reduce in place of NCCL for small messages.
 - **Two published recipes, both Apache-2.0:**
