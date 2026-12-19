@@ -11,6 +11,7 @@ scores are `tools/logprob_compare.py` against `data/baseline/2026-12-19-repeatab
 | Reference | `ring-det` | 25.0 | 73.6 | 181.0 | 100% | 0 | 0 | 5 of 5 |
 | + quantised draft head (`MTP_HEAD=nvfp4`) | `ring-dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
 | + MXFP8 trunk (`VLLM_ML5_TRUNK=mxfp8`) | `ring-opt1` | 32.0 | 83.7 | 186.6 | 97.61% | +0.00485 | 0.003158 | 5 of 5 |
+| + MXFP8 linear attention (`VLLM_ML5_GDP=mxfp8`) | `ring-opt1` | 34.5 | 89.8 | 203.0 | 96.86% | +0.00913 | 0.005133 | 5 of 5 |
 
 - **Draft head: free.** It changes what the drafter proposes, never what the model accepts,
   and the scores are identical at every position. Mean acceptance 2.38 tokens per step.
@@ -22,3 +23,14 @@ scores are `tools/logprob_compare.py` against `data/baseline/2026-12-19-repeatab
   stock FlashInfer in the image. Mean acceptance 2.36.
 - The published recipe reports 32 tok/s for these two steps together on a switch; the ring
   gives the same.
+- **MXFP8 linear attention: as much loss again.** One user gains a further 8% and sixteen
+  users 9%. Against the reference the top choice changes at 3.1% of positions and the cost is
+  0.009 nats per token (about 0.9% in perplexity), roughly double the trunk alone. Against the
+  trunk-only setting it changes 2.5% of positions and costs 0.004 nats. Mistral ships these
+  projections in BF16 in both of its models, so this step has no reference to check against.
+  Mean acceptance 2.37.
+- **Overall:** 25.0 to 34.5 tok/s for one user (+38%) with both lossy steps; 28.2 (+13%)
+  with nothing lossy. Every setting repeats bit for bit between two captures.
+
+Not measured here: task-level accuracy (these are per-token scores on six short prompts),
+tool-call validity under the lossy settings, and retrieval beyond 120K with them.
