@@ -117,5 +117,29 @@ With three draft tokens the first is accepted 68% of the time, the second 38% an
 faster than three for one user on these prompts. Why the third costs nearly three times what
 the second does is not known.
 
+## Everything that keeps full precision, together
+
+Image `ring-fast` (`B12X=cb71676c deploy/build-opt.sh "0102 0005 0009 0011 0103"
+spark-m5f:ring-fast`), started with `MTP=2 MTP_HEAD=nvfp4` and the two RDMA variables: the
+quantised draft head, the small GEMM kernel, the RDMA all-reduce in ring mode, and two draft
+tokens instead of three. No weight or activation is quantised.
+
+| Setting | Image | 1 user, tok/s | 4 users | 16 users | Top-1 agreement | NLL change, nats/token | KL (top 20) | Retrieval |
+|---|---|---|---|---|---|---|---|---|
+| Reference, 3 draft tokens | `ring-det` | 25.0 | 73.6 | 181.0 | 100% | 0 | 0 | 5 of 5 |
+| Draft head only | `ring-dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
+| All four together | `ring-fast` | 32.1 | 90.2 | 206.8 | 98.12% | +0.00154 | 0.001554 | 5 of 5 |
+
+- **+28% for one user, +23% for four, +14% for sixteen** over the reference, the same
+  one-user speed as the MXFP8 trunk gives (32.0) without quantising anything.
+- Two reorderings stacked move the top choice at 1.9% of positions; KL stays at the
+  reordering size and the NLL change is small. It repeats (two captures identical). Mean
+  acceptance 2.17 with two draft tokens.
+- **Pinning the helper threads costs nothing:** after `deploy/cool.sh` moved them, including
+  the RDMA helper, the speeds were 32.0 / 90.6 / 207.4.
+- **Heat is the cost.** Twenty seconds into a sixteen-user load, before pinning, the hottest
+  sensor read 93 C on rank 0 and 84 to 87 C on the others. The temperature under load with
+  the threads pinned was not captured (the sample was taken after the load ended).
+
 Not measured here: task-level accuracy (these are per-token scores on six short prompts),
 tool-call validity under the lossy settings, and retrieval beyond 120K with them.
