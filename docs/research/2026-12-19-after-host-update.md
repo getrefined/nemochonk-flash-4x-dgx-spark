@@ -176,3 +176,34 @@ verified rows (0.69 GiB) and two 4-bit reads for the drafts (0.17 GiB each), 1.0
 4-bit head reads 0.52 GiB in all, but puts the target's final layer at 4 bits. Both are in the
 next queue: the 8-bit one for speed only, the 4-bit one through the gate.
 
+## Shared output head and three draft tokens: measured
+
+All on image `ring-s4` with patch 0106 on. The head rows run without a separate draft copy, so
+target and drafter share one quantised head.
+
+| Setting | 1 user | 4 users | 16 users | Prefill | Accepted | Prefill path | Decode path |
+|---|---|---|---|---|---|---|---|
+| 0106 stack (for scale) | 50.1 | 117.4 | 243.0 | 2,319 | 2.22 | +0.488% [+0.427, +0.547] | +0.290% [+0.218, +0.363] |
+| Shared 8-bit head (`int8_per_channel_static`) | 49.6 | 118.2 | 245.3 | 2,325 | 2.19 | not gated | not gated |
+| Shared 4-bit head (`nvfp4_weight_only`) | 52.4 | 119.8 | 249.1 | 2,323 | 2.21 | +0.870% [+0.800, +0.943] | +0.741% [+0.640, +0.851] |
+| Three draft tokens | 49.0 | 109.5 | 233.0 | 2,321 | 2.48 | not gated | not gated |
+
+- **Shared 8-bit head: no gain**, as the byte count said (the same 1.03 GiB a step).
+- **Shared 4-bit head: passes the rule, and is a poor trade.** +4.6% for one user costs 0.38
+  points on the prefill path and 0.45 on the decode path, as much as every other lossy step
+  together, and leaves the interval's upper end at 0.94 of the 1.00 allowed. Tool cases 128 of
+  130, none malformed, coding 120 of 120. Not recommended.
+- **Two draft tokens stay.** Three accept more (2.48 against 2.22 a step) but each verified row
+  reads its own experts, and the total is slower at every load.
+
+## Where this leaves the stack
+
+Image `ring-s4`, two draft tokens with the 4-bit draft head, 0104, 8-bit trunk, 8-bit linear
+attention, 8-bit latent projections: **50.1 / 117.4 / 243.0 tokens a second at 1 / 4 / 16
+users, 2,319 for prefill at 120K**, at +0.49% perplexity on the prefill path and +0.29% on the
+decode path. Against the morning's stack (32.0 / 89.6 / 207.7 / 2,123): +57%, +31%, +17%, +9%.
+
+Left that could still move one user: a 4-bit trunk for decode (the largest read left, and the
+step most likely to break the rule, with half the budget already used), and sharding the
+latent projections across ranks instead of replicating them (lossless).
+
