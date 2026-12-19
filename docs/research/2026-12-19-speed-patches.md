@@ -58,5 +58,64 @@ Patch 0006 (b12x experts) was not measured: it passes `relu2_clamp_scale` to b12
 b12x in the image's stock FlashInfer 0.7.7 has no clamped ReLU² support. It needs the recipe's
 FlashInfer fork.
 
+## RDMA all-reduce on the ring (0011 with 0103)
+
+The vendored b12x (`image/flashinfer`) has an experimental neighbour-ring mode for its RDMA
+all-reduce: each rank connects only its two neighbours, and on four ranks a BF16 sum is two
+neighbour exchanges. Patch 0103 switches it on. Image `ring-roce`
+(`B12X=cb71676c deploy/build-opt.sh "0102 0005 0011 0103" spark-m5f:ring-roce`), started with
+`VLLM_ALLREDUCE_B12X_ROCE=1 VLLM_ALLREDUCE_B12X_ROCE_RING=1`.
+
+**Without weights** (`deploy/probe.sh --numerics --benchmark --repeat 200` on that image): all
+four ranks pass. Sums are exact, 200 repeats give one result eagerly and in a replayed graph,
+and the probe reports ring mode with two rails. BF16 all-reduce in a replayed CUDA graph,
+microseconds:
+
+| Message | NCCL, merged profile | RDMA, ring mode |
+|---|---|---|
+| 11 KB (one token) | 79 | 17 |
+| 45 KB | 100 | 25 |
+| 180 KB | 131 | 47 |
+| 2.9 MB | 391 | 366 (over 1 MiB it goes to NCCL) |
+| 23 MB | 1590 | 1550 (NCCL) |
+
+**With the model**, same method as the tables above:
+
+| Setting | Image | 1 user, tok/s | 4 users | 16 users | Top-1 agreement | NLL change, nats/token | KL (top 20) | Retrieval |
+|---|---|---|---|---|---|---|---|---|
+| Draft head (from above) | `ring-dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
+| + RDMA all-reduce, ring mode | `ring-roce` | 30.4 | 88.0 | 194.8 | 98.87% | +0.00401 | 0.001465 | 5 of 5 |
+
+- **Faster at low load:** +8% for one user, +16% for four, +2% for sixteen. Prefill is
+  unchanged (2,043 tok/s at 120K), as expected: large messages still use NCCL.
+- **Not bit-identical.** The sum is taken in a different order with BF16 rounding at different
+  points. Top-1 agreement and KL are the size of a reordering (compare 0009 above, and two
+  runs of the stock engine); the NLL change is larger than those and on 796 positions cannot be
+  told apart from either zero or a small real cost. It needs a larger evaluation set.
+- It repeats: two captures are the same file. Mean acceptance 2.47. No error, timeout or
+  traceback in the engine log.
+- **It adds a spinning thread.** b12x's RDMA helper (`flare-roce`) keeps one CPU thread at 100%
+  on every Spark. Before `deploy/cool.sh` moved it, the hottest sensor read 83 to 88 C on all
+  four Sparks under sixteen users, where the three Sparks other than rank 0 read 70 to 76 C
+  without it.
+- This is the first full-model run of b12x's ring mode that we know of; its own README says
+  ring serving under a model is unqualified. One hour of use is not a soak test.
+
+## How many draft tokens
+
+Image `ring-dh`, one request of 600 tokens, acceptance from the engine's counters:
+
+| Draft tokens | 1 user, tok/s | 4 users | Tokens per step | Step time |
+|---|---|---|---|---|
+| 0 | 17.5 | 55.8 | 1.00 | 57.1 ms |
+| 1 | 25.3 | 76.6 | 1.68 | 66.5 ms |
+| 2 | 30.0 | 81.4 | 2.10 | 70.0 ms |
+| 3 | 28.6 | 80.6 | 2.28 | 79.6 ms |
+
+With three draft tokens the first is accepted 68% of the time, the second 38% and the third
+22%. The third adds 9.6 ms to every step for 0.18 tokens, so two draft tokens are about 5%
+faster than three for one user on these prompts. Why the third costs nearly three times what
+the second does is not known.
+
 Not measured here: task-level accuracy (these are per-token scores on six short prompts),
 tool-call validity under the lossy settings, and retrieval beyond 120K with them.
