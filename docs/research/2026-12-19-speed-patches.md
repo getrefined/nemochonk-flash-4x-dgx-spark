@@ -32,5 +32,31 @@ scores are `tools/logprob_compare.py` against `data/baseline/2026-12-19-repeatab
 - **Overall:** 25.0 to 34.5 tok/s for one user (+38%) with both lossy steps; 28.2 (+13%)
   with nothing lossy. Every setting repeats bit for bit between two captures.
 
+## The small GEMM kernel (0009), on its own
+
+Image `ring-ll` (`deploy/build-opt.sh "0102 0005 0009" spark-m5f:ring-ll`): the draft-head
+setting plus patch 0009, which moves the expert router (5632 x 512, BF16 weights, FP32 result)
+to vLLM's `ll_bf16` kernel on SM12x. Same method as the table above.
+
+| Setting | Image | 1 user, tok/s | 4 users | 16 users | Top-1 agreement | NLL change, nats/token | KL (top 20) | Retrieval |
+|---|---|---|---|---|---|---|---|---|
+| Draft head (from above) | `ring-dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
+| + small GEMM kernel (0009) | `ring-ll` | 29.7 | 86.6 | 189.6 | 98.99% | -0.00172 | 0.001390 | 5 of 5 |
+
+- **Faster at low load:** +5% for one user, +14% for four, no change at sixteen.
+- **Not bit-identical, and not lossy in the usual sense.** No weight or activation loses
+  precision; the kernel adds the same products in a different order, and a router score that
+  rounds differently can pick a different expert. The distance from the reference (top choice
+  differs at 1.0% of positions, KL 0.0014) is the same size as the distance between two runs of
+  the stock engine (1.0 to 1.5%, KL 0.0010 to 0.0011, see the repeatability note), and the NLL
+  change is slightly negative. On 796 positions that is not evidence of a difference in
+  quality either way.
+- It repeats: two captures are the same file. Mean acceptance 2.46.
+- Largest single change in a log-probability: 0.45 nats.
+
+Patch 0006 (b12x experts) was not measured: it passes `relu2_clamp_scale` to b12x, and the
+b12x in the image's stock FlashInfer 0.7.7 has no clamped ReLU² support. It needs the recipe's
+FlashInfer fork.
+
 Not measured here: task-level accuracy (these are per-token scores on six short prompts),
 tool-call validity under the lossy settings, and retrieval beyond 120K with them.
