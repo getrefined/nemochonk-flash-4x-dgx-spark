@@ -2,7 +2,7 @@
 
 Not part of the serving image. `image/Dockerfile.opt` applies a chosen set on top of it as a
 separate tag (`deploy/build-opt.sh`), so each can be measured against the reference path and
-left out. All but 0101, 0102 and 0103 come unchanged from `willyb23/NemoChonk-Flash-422B-four-DGX-Spark-vLLM` on Hugging
+left out. All but 0101 to 0105 come unchanged from `willyb23/NemoChonk-Flash-422B-four-DGX-Spark-vLLM` on Hugging
 Face (revision `179060d3`, Apache-2.0), which keeps the numbering.
 
 | Patch | What it does | Switch | Changes the numbers? |
@@ -18,5 +18,7 @@ Face (revision `179060d3`, Apache-2.0), which keeps the numbering.
 | 0101 | Ours: batch-invariant mode pins the all-reduce to a tree, which a ring has no link for; this lets it keep the ring | `VLLM_BATCH_INVARIANT=1` with `VLLM_BATCH_INVARIANT_NCCL_ALGO=ring` | makes runs repeatable; a measuring mode, slower |
 | 0102 | Ours: turns off the Humming expert kernel's stream-K path on its own, which is where two runs of one prompt differ | `VLLM_HUMMING_BATCH_INVARIANT=1` | makes runs repeatable, at no measured speed cost |
 | 0103 | Ours: passes b12x's neighbour-ring mode to 0011, so each rank connects only its two neighbours (needs 0011) | `VLLM_ALLREDUCE_B12X_ROCE_RING=1` | to be measured |
+| 0104 | Pull request 15 of `mistral/Mistral5-NemoChonk-Preview`, without its test file: decode and speculative-verify windows that Cake does not take (all of them on SM121) run in one fused Triton kernel instead of the gates plus FLA's recurrent kernel. Tile sweep without a rebuild: `VLLM_ML5_GDP_FUSED_DECODE_BV=8\|16\|32\|64` forces the tile, `VLLM_ML5_GDP_FUSED_DECODE_SM_COUNT` changes the SM count its choice uses | `VLLM_ML5_GDP_FUSED_DECODE=1` | yes, slightly (gates computed in the kernel); not yet measured |
+| 0105 | vLLM pull request 75713: `compute_logits_local` for this model, so each rank samples its own requests instead of gathering full-vocabulary logits | `--enable-batch-sharded-sampling` (in `EXTRA_ARGS`) | upstream's test expects the same output; not yet measured |
 
 Build with the vendored b12x: `B12X=cb71676c deploy/build-opt.sh "<patches>" <tag>`.
