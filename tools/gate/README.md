@@ -24,6 +24,7 @@ A setting passes when all three hold against the reference configuration:
 | `prompts.jsonl` (built by `make_prompts.py`) | Prompt set for the perplexity check | 400 prompts: code 80 (15 languages, bug-finding, explanations), tools 50 (with tool schemas), json 50, maths 70, prose 55, summarise 55, multilingual 40 (24 languages) |
 | `capture.py` | Log-probabilities of the reference continuation, scored with the configuration's own weights, plus the top 20 alternatives at each position | Up to 256 generated positions per prompt, so about 100,000 in all |
 | `compare.py` | NLL change, perplexity change, top-1 agreement and KL, per category and overall, with a bootstrap interval that resamples prompts | Same |
+| `decode.py` | The same four figures as `compare.py`, from log-probabilities produced during greedy generation (the decode path), over positions up to the first divergence | Depends on how soon candidates diverge: about 20,000 positions at 98% top-1 agreement |
 | `toolcases.py` + `toolcalls.py` | Whether tool calls parse, pick the right function, satisfy the schema and carry the right key values | 130 cases: single 30, choice 30, parallel 20, none 20, nested 15, enum 15 |
 | `coding_tasks.py` + `coding.py` | Python tasks checked with hidden assert tests, run in a sandbox | 120 tasks. All 120 reference solutions pass in the docker sandbox and in bwrap, and a do-nothing answer fails all 120 (`coding.py --validate`) |
 | `selftest.py` | Runs the tools end to end against a local mock endpoint | n/a |
@@ -57,6 +58,44 @@ the figure is an approximate lower bound on the true KL.
 
 Exit codes: 0 pass, 1 fail, 2 inconclusive (the interval straddles the threshold, or prompts
 are missing).
+
+### Decode path (`decode.py`)
+
+`capture.py` scores a whole sequence in one call. The engine runs that call through its
+prefill path, with hundreds of rows per forward pass. Some speed settings change only the
+decode path, which runs 1 to 4 rows per step. Examples are a fused linear-attention decode
+kernel, a different GEMM kernel for 8 rows or fewer, and a lower-precision trunk used for
+decode only. The scoring capture never runs that code, so it cannot see these settings.
+
+`decode.py` takes the prompt token ids from a capture file, without the continuation. It
+asks `/v1/completions` for a greedy continuation of the same length as the reference
+capture, with `logprobs: 20` and `return_tokens_as_token_ids`. It stores the generated ids
+and, at each generated position, the chosen token's log-probability and the top 20 by token
+id. Nothing is teacher-forced. The reference and every candidate run the same command.
+
+`--compare` walks the two generated sequences from the start. A position counts while every
+earlier token is the same in both files. That means positions 0 to d, where d is the first
+position with different tokens: at d both engines still saw the same context. When the
+sequences match, every position counts. Over those positions it computes the figures from
+`compare.py` with the same code:
+
+- NLL change of the reference's chosen token. If that token is not in the candidate's top
+  20, it gets the candidate's 20th log-probability, and the output counts how often that
+  happened.
+- Perplexity change, top-1 agreement, and KL over the reference's top 20 plus a rest bucket.
+- A 95% bootstrap interval that resamples prompts within each category.
+
+It also prints the share of prompts whose whole continuation was identical, and the mean
+and median common prefix. Exit codes are as for `compare.py`. It refuses two files collected
+from different prompt sets or from captures with different prompt token ids.
+
+Top-1 agreement means less here than in `compare.py`. With greedy generation every position
+before d agrees by construction, and position d disagrees, so the figure follows from the
+prefix lengths.
+
+The decode path depends on how many requests share a step. At `--parallel 4` a step has up
+to 4 rows, and at `--parallel 1` it has 1. Collect the reference and the candidate at the
+same `--parallel`, and choose it to match the batch size the setting is meant for.
 
 ### Tool calls (`toolcalls.py`)
 
@@ -140,6 +179,24 @@ python3 coding.py    --run code-cand.jsonl code-cand-res.jsonl --sandbox docker
 python3 coding.py    --compare code-ref-res.jsonl code-cand-res.jsonl    # exit 0 / 1
 ```
 
+### Decode-path settings
+
+```sh
+python3 decode.py $URL $KEY dec-ref.jsonl  --from ref.jsonl --parallel 4 --label ring-det
+python3 decode.py $URL $KEY dec-ref2.jsonl --from ref.jsonl --parallel 4 --label ring-det
+python3 decode.py --compare dec-ref.jsonl dec-ref2.jsonl     # must be exactly 0: 100% identical
+python3 decode.py $URL $KEY dec-cand.jsonl --from ref.jsonl --parallel 4 --label ring-opt1
+python3 decode.py --compare dec-ref.jsonl dec-cand.jsonl --json cand-dec.json   # exit 0 / 1 / 2
+```
+
+The reference must be collected twice and compared with itself first. The result must be
+exactly 0, with every continuation identical. If it is not, generation is not repeatable at
+that `--parallel`. Then collect everything, reference and candidates, at `--parallel 1`.
+
+Each collection is 400 generations of 256 tokens, so it takes about as long as the
+generation step of a reference capture (about 25 min at `--parallel 4`, 70 min at
+`--parallel 1`). The server must allow `logprobs: 20` (vLLM's `--max-logprobs`, default 20).
+
 Try `--limit 3` first against a new server. The capture depends on four things this repo has
 not yet checked against the real endpoint:
 
@@ -195,6 +252,33 @@ At the threshold, a 1% perplexity rise is 0.00995 nats per token.
 - `compare.py` prints the real interval, which replaces this estimate.
 - The interval covers the sampling of prompts. It does not cover run-to-run engine noise,
   which the re-score check above measures (zero in repeatable mode).
+
+### Decode path: about ±0.3% at 98% top-1 agreement
+
+Positions after the first divergence are dropped, so the number of usable positions depends
+on how soon a candidate diverges.
+
+**Arithmetic:**
+
+- If each position agrees with probability a, the number of identical tokens before the
+  first divergence is geometric, with mean a / (1 − a). At a = 98% that is 49 tokens, so
+  about 50 positions per prompt count, including the divergence.
+- That gives about 400 × 50 = 20,000 positions, not 100,000.
+- With the same per-token spread (0.1 nats) and design effect (4) as above, the standard
+  error is about 0.1 / √20,000 × 2 ≈ 0.0014 nats. The 95% interval is about ±0.0028 nats, or
+  ±0.28% in perplexity.
+- A setting with a true rise below about 0.7% passes, and one above about 1.3% fails.
+- At a = 99.5% the mean prefix is 199 tokens, cut to about 145 by the 256-token limit, which
+  gives about 58,000 positions and about ±0.17%.
+
+**Selection:** whether position i counts depends only on agreement at positions 0 to i − 1,
+never on position i itself. So the figures at a counted position are not chosen by their own
+value, and the divergence position is counted whether or not it diverges. The selection does
+change which contexts are sampled: early positions and contexts where the two configurations
+agree are over-represented. A setting whose damage grows with context length, or falls mostly
+in contexts that also make it diverge early, is measured on fewer of those positions, so its
+harm can be understated. `compare.py` has no such selection, but cannot see decode-only
+changes.
 
 ### Tool calls: misses a malformed rate below about 2%
 
@@ -254,6 +338,9 @@ strongly perturbed. Against them it checks that:
 - the capture resumes cleanly after an interrupted run, including a torn last line;
 - `compare.py` passes the clean and the slightly perturbed candidates, fails the strongly
   perturbed one, and returns inconclusive when the threshold sits inside the interval;
+- `decode.py` resumes cleanly; `--compare` gives exactly 0 with every continuation identical
+  for the clean mock, passes the slightly perturbed one, fails the strongly perturbed one, and
+  refuses a file from another prompt set;
 - `toolcalls.py --compare` passes clean and fails perturbed (28 new malformed replies);
 - `coding.py` refuses to run without `--sandbox`, and on 24 tasks in docker passes clean and
   fails perturbed;
@@ -267,3 +354,19 @@ strongly perturbed. Against them it checks that:
 - After changing `coding_tasks.py`, run `python3 coding.py --validate --sandbox docker`.
 - All prompt, case and task text was written for this repo. None of it comes from a
   published benchmark.
+
+## What the first run on the real endpoint showed (2026-12-19)
+
+- **Score one request at a time.** Two serial re-scores of the reference were identical over
+  92,387 positions. Scoring sixteen at once was not: against serial it moved top-1 agreement
+  to 98.85% and KL to 0.0015, with no bias (NLL change -0.004%, interval -0.026 to +0.020).
+  The repeatable mode repeats for a fixed batch, not for a request in any batch. So generate
+  the reference continuation in parallel, re-score it with `--parallel 1`, compare against
+  that file, and score every candidate with `--parallel 1`.
+- **The decode check also repeats serially** (`decode.py --parallel 1`).
+- **The coding tasks are at ceiling.** The reference passed 120 of 120 twice. The check can
+  only catch gross breakage.
+- **Tool calls:** 128 of 130 pass, none malformed, identical on two runs.
+- **A bias to remember:** the continuation is the reference's own greedy output, so any
+  change, even unbiased noise, tends to lower those tokens' log-probability. The gate reads
+  slightly high.

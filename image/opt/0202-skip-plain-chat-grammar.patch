@@ -1,0 +1,34 @@
+# Ported from ericlewis/spark-nemochonk on GitHub, commit 88c798d, upstream patch
+# 0017-ml5-parser-cache-fast-plain-chat-and-local-argmax.patch. Apache-2.0.
+# What it does: with VLLM_ML5_SKIP_PLAIN_CHAT_GRAMMAR=1, a chat request with no tools, a
+# text response format and no structured outputs is not given the Mistral Lark grammar, so
+# it decodes unconstrained. Requests with tools or response_format keep the grammar.
+# Changes made to port it: only the parser/mistral.py hunk, unchanged. Left out:
+# - The _build_drop_info cache: this tree already caches _compute_drop_info by content
+#   (functools.lru_cache); upstream's id()-keyed cache does not apply here.
+# - The mtp.py vocab_start_index fix: it patches the local-argmax code of upstream 0015,
+#   which this tree does not have.
+--- a/vllm/parser/mistral.py
++++ b/vllm/parser/mistral.py
+@@ -5,6 +5,7 @@
+ 
+ import functools
+ import json
++import os
+ from collections.abc import Sequence
+ from enum import Enum, auto
+ from random import choices
+@@ -431,6 +432,13 @@
+             return request
+ 
+         response_format = _mistral_response_format(request)
++        if (
++            os.environ.get("VLLM_ML5_SKIP_PLAIN_CHAT_GRAMMAR", "0") == "1"
++            and not request.tools
++            and response_format.get("type") == "text"
++            and getattr(request, "structured_outputs", None) is None
++        ):
++            return request
+         # The grammar replaces response_format as the engine constraint.
+         request.response_format = None
+ 

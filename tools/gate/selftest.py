@@ -13,6 +13,9 @@ answers). Then runs the real command lines:
 - compare.py: the clean candidate must PASS (exit 0), a slightly perturbed one (well under
   1%) must PASS, the strongly perturbed one must FAIL (exit 1),
   and a threshold set at the perturbed point estimate must be INCONCLUSIVE (exit 2);
+- decode.py collect on all three mocks (plus an interrupted and resumed run) and --compare:
+  clean must be exactly 0 with every continuation identical, slightly perturbed must PASS,
+  strongly perturbed must FAIL, and files from another prompt set must be refused;
 - toolcalls.py on both mocks and --compare: clean vs clean exit 0, perturbed exit 1;
 - coding.py (when docker and the python image are present): collect, run in the sandbox,
   compare: clean exit 0, perturbed exit 1; and the sandbox must refuse to run without
@@ -112,12 +115,24 @@ class Mock(http.server.BaseHTTPRequestHandler):
                     entry.setdefault(str(t), {"logprob": lps[t], "rank": r + 1, "decoded_token": f"<{t}>"})
                 out.append(entry)
             return {"choices": [{"index": 0, "text": "x", "finish_reason": "length", "prompt_logprobs": out}]}
-        gen = []
+        # greedy generation; logprobs shaped like vLLM's CompletionLogProbs: per position the chosen
+        # token first, then the top k by rank, at most k + 1 entries, keyed "token_id:N"
+        as_ids = body.get("return_tokens_as_token_ids")
+        name = (lambda t: f"token_id:{t}") if as_ids else (lambda t: f"<{t}>")
+        k = body.get("logprobs") or 0
+        gen, chosen, tops = [], [], []
         for _ in range(body["max_tokens"]):
             lps = logprobs_at(ids + gen, self.perturb)
-            gen.append(ranked(lps)[0])
-        return {"choices": [{"index": 0, "text": "", "finish_reason": "length",
-                             "logprobs": {"tokens": [f"token_id:{t}" for t in gen]}}]}
+            t = ranked(lps)[0]
+            gen.append(t)
+            chosen.append(lps[t])
+            top = {name(t): lps[t]}
+            for alt in ranked(lps)[:k]:
+                top.setdefault(name(alt), lps[alt])
+            tops.append(dict(list(top.items())[:k + 1]))
+        logprobs = {"tokens": [name(t) for t in gen], "token_logprobs": chosen, "top_logprobs": tops,
+                    "text_offset": list(range(len(gen)))}
+        return {"choices": [{"index": 0, "text": "", "finish_reason": "length", "logprobs": logprobs}]}
 
     def chat(self, body):
         user = body["messages"][-1]["content"]
@@ -211,6 +226,36 @@ def main() -> None:
     out = run(["compare.py", p("ref.jsonl"), p("cand-noisy.jsonl"), "--json", p("noisy.json")], expect=1)
     point = json.load(open(p("noisy.json")))["categories"]["ALL"]["ppl_pct"]
     run(["compare.py", p("ref.jsonl"), p("cand-noisy.jsonl"), "--max-ppl-rise", f"{point:.4f}"], expect=2)
+
+    # decode path: greedy generation with logprobs, nothing teacher-forced
+    dec = ["--from", p("ref.jsonl"), "--parallel", "4"]
+    run(["decode.py", clean, key_file, p("dec-ref.jsonl")] + dec + ["--label", "mock reference"])
+    run(["decode.py", clean, key_file, p("dec-clean.jsonl")] + dec + ["--label", "mock clean"])
+    run(["decode.py", mild, key_file, p("dec-mild.jsonl")] + dec + ["--label", "mock slightly perturbed"])
+    run(["decode.py", noisy, key_file, p("dec-noisy.jsonl")] + dec + ["--label", "mock perturbed"])
+    lines = open(p("dec-clean.jsonl"), encoding="utf-8").read().splitlines()
+    half = lines[: 1 + (len(lines) - 1) // 2]
+    with open(p("dec-resumed.jsonl"), "w", encoding="utf-8") as handle:
+        handle.write("\n".join(half) + "\n" + lines[-1][:40])  # plus a torn line
+    out = run(["decode.py", clean, key_file, p("dec-resumed.jsonl")] + dec + ["--label", "mock clean"])
+    assert f"{len(half) - 1} already done" in out, "decode resume did not skip finished prompts"
+    for cand in ("dec-clean.jsonl", "dec-resumed.jsonl"):
+        run(["decode.py", "--compare", p("dec-ref.jsonl"), p(cand), "--json", p("dec-clean.json")], expect=0)
+        s = json.load(open(p("dec-clean.json")))["categories"]["ALL"]
+        assert s["dnll"] == 0 and s["kl"] == 0 and s["top1_agree_pct"] == 100 and s["identical_pct"] == 100, \
+            f"clean decode compare is not exactly 0: {s}"
+    run(["decode.py", "--compare", p("dec-ref.jsonl"), p("dec-mild.jsonl")], expect=0)
+    run(["decode.py", "--compare", p("dec-ref.jsonl"), p("dec-noisy.jsonl"), "--json", p("dec-noisy.json")], expect=1)
+    s = json.load(open(p("dec-noisy.json")))["categories"]["ALL"]
+    assert s["identical_pct"] < 100 and s["positions"] < s["prompts"] * 48, "perturbed mock never diverged"
+    # a decode file from another prompt set is refused
+    lines = open(p("dec-clean.jsonl"), encoding="utf-8").read().splitlines()
+    meta = json.loads(lines[0])
+    meta["meta"]["source_sha256"] = "0" * 64
+    with open(p("dec-other.jsonl"), "w", encoding="utf-8") as handle:
+        handle.write("\n".join([json.dumps(meta)] + lines[1:]) + "\n")
+    run(["decode.py", "--compare", p("dec-ref.jsonl"), p("dec-other.jsonl"), "--json", p("dec-other.json")], expect=1)
+    assert not os.path.exists(p("dec-other.json")), "decode compare accepted a different prompt set"
 
     # tool calls
     run(["toolcalls.py", clean, key_file, p("tools-ref.jsonl"), "--label", "mock reference"])

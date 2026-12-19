@@ -102,6 +102,26 @@ def line(name: str, s: dict) -> str:
             f"top-1 {s['top1_agree_pct']:6.2f}%  KL {s['kl']:.6f}  max|d| {s['max_abs_dlogprob']:.3f}")
 
 
+def decide(overall: dict, max_ppl_rise: float, missing: list, allow_missing: bool) -> tuple[str, int, str]:
+    """(verdict, exit code, summary line) from the overall row's interval against the threshold."""
+    limit = math.log1p(max_ppl_rise / 100)
+    lo, hi = overall["ci"]
+    if missing and not allow_missing:
+        verdict, code = f"INCONCLUSIVE: {len(missing)} prompts missing from the candidate", 2
+    elif hi <= limit:
+        verdict, code = "PASS", 0
+    elif lo > limit:
+        verdict, code = "FAIL", 1
+    else:
+        verdict, code = "INCONCLUSIVE: the interval straddles the threshold", 2
+    if missing and allow_missing:
+        verdict += f" ({len(missing)} prompts missing, ignored)"
+    summary = (f"VERDICT {verdict}  perplexity change {overall['ppl_pct']:+.3f}% "
+               f"(95% CI {overall['ci_ppl_pct'][0]:+.3f}% to {overall['ci_ppl_pct'][1]:+.3f}%), "
+               f"threshold +{max_ppl_rise:.2f}% ({limit:.5f} nats/token)")
+    return verdict, code, summary
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("reference")
@@ -145,21 +165,7 @@ def main() -> None:
     print(line("ALL", result["written"]["ALL"]))
 
     overall = result["categories"]["ALL"]
-    limit = math.log1p(args.max_ppl_rise / 100)
-    lo, hi = overall["ci"]
-    if missing and not args.allow_missing:
-        verdict, code = f"INCONCLUSIVE: {len(missing)} prompts missing from the candidate", 2
-    elif hi <= limit:
-        verdict, code = "PASS", 0
-    elif lo > limit:
-        verdict, code = "FAIL", 1
-    else:
-        verdict, code = "INCONCLUSIVE: the interval straddles the threshold", 2
-    if missing and args.allow_missing:
-        verdict += f" ({len(missing)} prompts missing, ignored)"
-    summary = (f"VERDICT {verdict}  perplexity change {overall['ppl_pct']:+.3f}% "
-               f"(95% CI {overall['ci_ppl_pct'][0]:+.3f}% to {overall['ci_ppl_pct'][1]:+.3f}%), "
-               f"threshold +{args.max_ppl_rise:.2f}% ({limit:.5f} nats/token)")
+    verdict, code, summary = decide(overall, args.max_ppl_rise, missing, args.allow_missing)
     print(summary)
     result.update(verdict=verdict, exit_code=code, threshold_pct=args.max_ppl_rise)
     if args.json:

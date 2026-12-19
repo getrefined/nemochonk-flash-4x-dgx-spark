@@ -1,0 +1,96 @@
+# Ported from ericlewis/spark-nemochonk on GitHub, commit 88c798d, upstream patch
+# 0018-ml5-hybrid-mxfp8-prefill-batch-shard-and-warmup.patch (its kernel_warmup.py part
+# only). Apache-2.0.
+# What it does: at startup, compiles the sparse-MQA Triton kernels (BF16 and FP8, single
+# pass and 2/4/8/16 KV splits, with and without topk_length) for the local head count, so
+# _sparse_mqa_bf16_split_kernel is not compiled during the first long prompt.
+# Changes made to port it: behind a new switch VLLM_ML5_SPARSE_MQA_WARMUP=1 (upstream runs
+# it unconditionally). Left out: the hybrid NVFP4/MXFP8 linear (needs upstream 0008 and 0013)
+# and compute_logits_local (our 0105 already has it).
+--- a/vllm/model_executor/warmup/kernel_warmup.py
++++ b/vllm/model_executor/warmup/kernel_warmup.py
+@@ -7,6 +7,7 @@
+ 
+ import gc
+ import json
++import os
+ import sys
+ import time
+ from collections.abc import Generator
+@@ -305,6 +306,68 @@
+     )
+ 
+ 
++def _ml5_sparse_mqa_warmup(worker: "Worker") -> None:
++    # VLLM_ML5_SPARSE_MQA_WARMUP=1: compile the Mistral Large 5 sparse-MQA
++    # Triton kernels for every split count at startup instead of on the first
++    # long prompt.
++    if os.environ.get("VLLM_ML5_SPARSE_MQA_WARMUP", "0") != "1":
++        return
++    if not current_platform.is_cuda():
++        return
++    if "vllm.models.mistral.mistral_large5" not in sys.modules:
++        return
++    try:
++        from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
++            MistralSparseMQAAttention,
++        )
++        from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
++            FP8_ROW_BYTES,
++        )
++        from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_triton import (
++            triton_sparse_mqa_fp8_fwd,
++            triton_sparse_mqa_fwd,
++        )
++    except Exception:
++        return
++
++    model = worker.get_model()
++    sample_mod = None
++    for mod in model.modules():
++        if isinstance(mod, MistralSparseMQAAttention):
++            sample_mod = mod
++            break
++    if sample_mod is None:
++        return
++
++    h_q = int(getattr(sample_mod, "num_heads", 0))
++    head_dim = int(getattr(sample_mod, "head_dim", 0))
++    if h_q <= 0 or head_dim <= 0:
++        return
++    device = worker.device
++    sm_scale = head_dim**-0.5
++
++    with _outside_kv_cache_transient_window(worker), torch.inference_mode():
++        q = torch.zeros((4, h_q, head_dim), dtype=torch.bfloat16, device=device)
++        kv_bf16 = torch.zeros(
++            (256, 1, 2 * head_dim), dtype=torch.bfloat16, device=device
++        )
++        kv_fp8 = torch.zeros(
++            (256, 1, FP8_ROW_BYTES), dtype=torch.uint8, device=device
++        )
++        indices = torch.zeros((4, 1, 128), dtype=torch.int32, device=device)
++        topk_len = torch.full((4,), 128, dtype=torch.int32, device=device)
++        for num_splits in (1, 2, 4, 8, 16):
++            for tl_arg in (None, topk_len):
++                triton_sparse_mqa_fwd(
++                    q, kv_bf16, indices, sm_scale, topk_length=tl_arg, num_splits=num_splits
++                )
++                triton_sparse_mqa_fp8_fwd(
++                    q, kv_fp8, indices, sm_scale, topk_length=tl_arg, num_splits=num_splits
++                )
++        torch.accelerator.synchronize()
++    logger.info_once("Warmed up MistralLarge5 sparse-MQA Triton split kernels.")
++
++
+ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
+     from vllm.model_executor.warmup.step5_dsa_warmup import step5_dsa_warmup
+ 
+@@ -401,6 +464,7 @@
+                 deep_gemm_warmup(model, max_tokens)
+ 
+     b12x_warmup(worker, cudagraph_capture_sizes)
++    _ml5_sparse_mqa_warmup(worker)
+ 
+     # The MSA kernels, and the CuTe DSL their modules import, are CUDA-only.
+     # Only MiniMax-M3 has MSA layers, and its package is loaded iff it is served.

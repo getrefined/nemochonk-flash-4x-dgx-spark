@@ -1,0 +1,114 @@
+# Ported from ericlewis/spark-nemochonk on GitHub, commit 88c798d, upstream patch
+# 0007-ml5-sm121-bf16-and-wideres.patch (with the indexer guards of its 0014). Apache-2.0.
+# What it does: calls the spark_sm121_ops CUDA extension (upstream csrc/spark_sm121_ops.cu),
+# which is NOT in the image: build and install it before turning either switch on, or the
+# first forward fails on the import.
+# - VLLM_ML5_SM121_BF16_GEMV=1: indexer wq_b and wk_weights_proj through its split-K BF16
+#   GEMV (at most 16 rows; cuBLAS above), only while those weights are BF16.
+# - VLLM_ML5_SM121_WIDERES=1: the wide-residual write + read + RMSNorm for at most 16 tokens,
+#   3 streams, BF16 streams and no MXFP8 output, through its CUDA kernel with PDL.
+# Changes made to port it:
+# - Left out the mlp.gate and GDP w_decay_beta hooks: our 0009 already sends both to the
+#   cuteDSL ll_bf16 kernel on SM12x.
+# - The indexer hook takes upstream 0014's per-weight BF16 check (0007 alone would hand an
+#   MXFP8 wq_b to a BF16 kernel when VLLM_ML5_TRUNK=mxfp8).
+# - The wide-residual hook also requires BF16 update, extra_update and weight2 and
+#   hidden_size % 8 == 0, because the kernel reads them as packed BF16 without checking.
+--- a/vllm/models/mistral/mistral_large5/nvidia/indexer.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/indexer.py
+@@ -3,6 +3,7 @@
+ """DSA lightning indexer and self-addressed FP8 key cache for Mistral Large 5."""
+ 
+ import math
++import os
+ from typing import Any
+ 
+ import torch
+@@ -656,9 +657,33 @@
+ 
+     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+         q_in = self.q_input_norm(hidden_states)
+-        q, _ = self.wq_b(q_in)
++        use_sm121_bf16 = (
++            os.environ.get("VLLM_ML5_SM121_BF16_GEMV") == "1"
++            and hidden_states.dtype == torch.bfloat16
++        )
++        if (
++            use_sm121_bf16
++            and isinstance(getattr(self.wq_b, "weight", None), torch.Tensor)
++            and self.wq_b.weight.dtype == torch.bfloat16
++        ):
++            import spark_sm121_ops  # noqa: F401
++
++            q = torch.ops.spark_sm121.bf16_linear_bf16(q_in, self.wq_b.weight)
++        else:
++            q, _ = self.wq_b(q_in)
+         q = q.view(-1, self.n_heads, self.head_dim)
+-        kw, _ = self.wk_weights_proj(hidden_states)
++        if (
++            use_sm121_bf16
++            and isinstance(getattr(self.wk_weights_proj, "weight", None), torch.Tensor)
++            and self.wk_weights_proj.weight.dtype == torch.bfloat16
++        ):
++            import spark_sm121_ops  # noqa: F401
++
++            kw = torch.ops.spark_sm121.bf16_linear_bf16(
++                hidden_states, self.wk_weights_proj.weight
++            )
++        else:
++            kw, _ = self.wk_weights_proj(hidden_states)
+         k, weights = kw.split([self.head_dim, self.n_heads], dim=-1)
+ 
+         if self.use_fused_fp8:
+--- a/vllm/models/mistral/mistral_large5/nvidia/wide_residual.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/wide_residual.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Wide residual streams for ML5: fused write + read + RMSNorm (+ MXFP8 quant)."""
+ 
++import os
+ from typing import NamedTuple
+ 
+ import torch
+@@ -344,6 +345,41 @@
+         if quantize2
+         else num_tokens
+     )
++    if (
++        os.environ.get("VLLM_ML5_SM121_WIDERES") == "1"
++        and not quantize
++        and not quantize2
++        and 0 < num_tokens <= 16
++        and num_streams == 3
++        and hidden_size <= 6144
++        and hidden_size % 8 == 0
++        and streams.dtype == torch.bfloat16
++        and weight.dtype == torch.bfloat16
++        and (not read2 or weight2.dtype == torch.bfloat16)
++        and (not write or update.dtype == torch.bfloat16)
++        and (extra_update is None or extra_update.dtype == torch.bfloat16)
++    ):
++        import spark_sm121_ops  # noqa: F401
++
++        ns, o1, o2 = torch.ops.spark_sm121.wide_read_rms_norm(
++            streams,
++            update if write else None,
++            extra_update,
++            write_logit if write else None,
++            retention_logit if write else None,
++            float(max_forget),
++            read_logit,
++            weight,
++            float(eps),
++            bool(store_normed),
++            read_logit2 if read2 else None,
++            weight2 if read2 else None,
++            float(eps2),
++            bool(store_normed2),
++        )
++        empty = streams.new_empty((0,), dtype=torch.uint8)
++        empty_q = streams.new_empty((0,), dtype=torch.float8_e4m3fn)
++        return (ns, o1, empty_q, empty, o2, empty_q, empty)
+     block_size = triton.next_power_of_2(hidden_size)
+     _fused_wide_read_rms_norm_kernel[(num_rows,)](
+         streams,
