@@ -2,7 +2,7 @@
 
 Not part of the serving image. `image/Dockerfile.opt` applies a chosen set on top of it as a
 separate tag (`deploy/build-opt.sh`), so each can be measured against the reference path and
-left out. 0201 to 0204 are our ports from another project (see their rows). Of the rest, all but 0101 to 0105 come unchanged from `willyb23/NemoChonk-Flash-422B-four-DGX-Spark-vLLM` on Hugging
+left out. 0201 to 0204 are our ports from another project (see their rows). Of the rest, all but 0101 to 0106 come unchanged from `willyb23/NemoChonk-Flash-422B-four-DGX-Spark-vLLM` on Hugging
 Face (revision `179060d3`, Apache-2.0), which keeps the numbering.
 
 | Patch | What it does | Switch | Changes the numbers? |
@@ -20,6 +20,7 @@ Face (revision `179060d3`, Apache-2.0), which keeps the numbering.
 | 0103 | Ours: passes b12x's neighbour-ring mode to 0011, so each rank connects only its two neighbours (needs 0011) | `VLLM_ALLREDUCE_B12X_ROCE_RING=1` | to be measured |
 | 0104 | Pull request 15 of `mistral/Mistral5-NemoChonk-Preview`, without its test file: decode and speculative-verify windows that Cake does not take (all of them on SM121) run in one fused Triton kernel instead of the gates plus FLA's recurrent kernel. Tile sweep without a rebuild: `VLLM_ML5_GDP_FUSED_DECODE_BV=8\|16\|32\|64` forces the tile, `VLLM_ML5_GDP_FUSED_DECODE_SM_COUNT` changes the SM count its choice uses | `VLLM_ML5_GDP_FUSED_DECODE=1` | in decode only (gates computed in the kernel); decode accuracy not yet measured. Speed: +4% for one and four users, +0.6% at sixteen |
 | 0105 | vLLM pull request 75713: `compute_logits_local` for this model, so each rank samples its own requests instead of gathering full-vocabulary logits | `--enable-batch-sharded-sampling` (in `EXTRA_ARGS`) | upstream's test expects the same output. **Does not start on a ring**: its all-to-all needs a path between every pair of ranks. Retest on a switch |
+| 0106 | Ours: convert the two latent projections around the routed experts to MXFP8 as well (needs 0008 and 0013). Mistral ships them in BF16 in both models; they are replicated, so every rank reads them whole on every step, and after 0008 and 0010 they are the largest BF16 read left | `VLLM_ML5_LATENT=mxfp8` for both, or `VLLM_ML5_LATENT_DOWN=mxfp8` / `VLLM_ML5_LATENT_UP=mxfp8` for one | yes, lossy; to be measured |
 | 0201 | Ported from `ericlewis/spark-nemochonk` (commit `88c798d`, Apache-2.0), its patch 0012 in part: the experts' clamped ReLU² runs as one Triton kernel instead of Humming's input processing. Our port divides the way Humming does, so results should match | `VLLM_ML5_FAST_MOE_ACT=1` | not expected to; to be measured |
 | 0202 | Same source, patch 0017 in part: plain chat (no tools, no response format) decodes without the grammar | `VLLM_ML5_SKIP_PLAIN_CHAT_GRAMMAR=1` | yes: unconstrained plain chat |
 | 0203 | Same source, patch 0007 in part: small-batch BF16 kernels for the two indexer projections and a CUDA kernel for the wide-residual read. **Not buildable yet**: it needs the source's CUDA extension compiled into the image, and `Dockerfile.opt` has no compile step. Built with fast-math, so not bit-exact; its split-K path uses atomic adds, so runs may not repeat | `VLLM_ML5_SM121_BF16_GEMV=1`, `VLLM_ML5_SM121_WIDERES=1` | yes, slightly |

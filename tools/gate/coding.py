@@ -13,6 +13,10 @@ Compare two result files (reference first):
 
     python3 coding.py --compare <ref-results.jsonl> <cand-results.jsonl> [--max-points-lost 1]
 
+Compare reply lengths of two answer files, reasoning included (an alarm, no verdict):
+
+    python3 coding.py --tokens <ref-answers.jsonl> <cand-answers.jsonl>
+
 Check the task set itself (every reference solution passes, a do-nothing answer fails):
 
     python3 coding.py --validate --sandbox docker
@@ -154,10 +158,11 @@ def collect(args) -> None:
         body = {"model": args.model, "messages": [{"role": "user", "content": task["prompt"] + INSTRUCTION}],
                 "temperature": 0, "max_tokens": args.max_tokens}
         body.update(extra)
-        choice = gatelib.post(url.rstrip("/"), "/v1/chat/completions", body, key)["choices"][0]
+        reply = gatelib.post(url.rstrip("/"), "/v1/chat/completions", body, key)
+        choice = reply["choices"][0]
         content = (choice.get("message") or {}).get("content") or ""
         return {"id": task["id"], "finish_reason": choice.get("finish_reason") or "", "content": content,
-                "code": extract(content)}
+                "code": extract(content), "tokens": (reply.get("usage") or {}).get("completion_tokens")}
 
     failed = gatelib.run_parallel(todo, work, writer, args.parallel, "coding")
     writer.close()
@@ -243,11 +248,41 @@ def compare(args) -> int:
     return 1
 
 
+def tokens(args) -> None:
+    """Reply length (reasoning included) per task, candidate against reference. No verdict: a model
+    that reasons for longer is slower to an answer at the same tokens a second, and perplexity
+    does not show it."""
+    ref_meta, refs = gatelib.load_jsonl(args.tokens[0])
+    cand_meta, cands = gatelib.load_jsonl(args.tokens[1])
+    shared = [i for i in sorted(set(refs) & set(cands))
+              if refs[i].get("tokens") is not None and cands[i].get("tokens") is not None]
+    if not shared:
+        sys.exit("no task has a token count in both files (collected before counts were recorded?)")
+    pairs = [(refs[i]["tokens"], cands[i]["tokens"]) for i in shared]
+
+    def change(sample: list) -> float:
+        return 100 * (sum(c for _, c in sample) / max(sum(r for r, _ in sample), 1) - 1)
+
+    lo, hi = gatelib.bootstrap_ci({"all": pairs}, change)
+    limit_r, limit_c = ref_meta.get("max_tokens"), cand_meta.get("max_tokens")
+    print(f"tasks with token counts in both files {len(shared)}")
+    for name, k, runs, limit in (("reference", 0, refs, limit_r), ("candidate", 1, cands, limit_c)):
+        counts = sorted(p[k] for p in pairs)
+        cut = sum(runs[i]["finish_reason"] == "length" for i in shared)
+        print(f"{name:9}  total {sum(counts):7d}  median {counts[len(counts) // 2]:5d}  "
+              f"largest {counts[-1]:5d}  cut off at the limit ({limit}): {cut}")
+    print(f"total reply tokens {change(pairs):+.1f}% (95% CI {lo:+.1f}% to {hi:+.1f}%)")
+    longest = sorted(shared, key=lambda i: -max(refs[i]["tokens"], cands[i]["tokens"]))[:5]
+    print("longest: " + "  ".join(f"{i} {refs[i]['tokens']}->{cands[i]['tokens']}" for i in longest))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("args", nargs="*", help="<base url> <api key file> <answers.jsonl> (collect mode)")
     parser.add_argument("--run", nargs=2, metavar=("ANSWERS", "RESULTS"))
     parser.add_argument("--compare", nargs=2, metavar=("REF", "CAND"))
+    parser.add_argument("--tokens", nargs=2, metavar=("REF_ANSWERS", "CAND_ANSWERS"),
+                        help="compare reply lengths of two answer files (no verdict)")
     parser.add_argument("--validate", action="store_true")
     parser.add_argument("--sandbox", choices=["docker", "bwrap"])
     parser.add_argument("--image", default="python:3.12-slim", help="docker image, must exist locally")
@@ -265,6 +300,9 @@ def main() -> None:
     args = parser.parse_args()
     if args.compare:
         sys.exit(compare(args))
+    if args.tokens:
+        tokens(args)
+        return
     if args.validate:
         validate(args)
     elif args.run:

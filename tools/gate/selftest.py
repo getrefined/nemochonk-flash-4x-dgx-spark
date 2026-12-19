@@ -155,7 +155,8 @@ class Mock(http.server.BaseHTTPRequestHandler):
             code = f"def {task['entry']}(*args, **kwargs):\n    raise NotImplementedError\n"
         content = f"Here is the solution.\n\n```python\n{code}```\n"
         return {"choices": [{"index": 0, "message": {"role": "assistant", "content": content},
-                             "finish_reason": "stop"}]}
+                             "finish_reason": "stop"}],
+                "usage": {"completion_tokens": len(content) // (3 if self.perturb else 4)}}
 
 
 def serve(perturb: float) -> tuple[http.server.ThreadingHTTPServer, str]:
@@ -273,6 +274,7 @@ def main() -> None:
         lim = ["--limit", "24"]
         run(["coding.py", clean, key_file, p("code-ref.jsonl")] + lim)
         run(["coding.py", noisy, key_file, p("code-noisy.jsonl")] + lim)
+        run(["coding.py", "--tokens", p("code-ref.jsonl"), p("code-noisy.jsonl")], expect=0)
         run(["coding.py", "--run", p("code-ref.jsonl"), p("code-ref-res.jsonl")], expect=None)
         assert not os.path.exists(p("code-ref-res.jsonl")), "ran model code without a sandbox"
         run(["coding.py", "--run", p("code-ref.jsonl"), p("code-ref-res.jsonl"), "--sandbox", "docker"])

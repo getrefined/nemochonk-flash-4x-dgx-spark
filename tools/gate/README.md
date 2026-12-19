@@ -125,6 +125,15 @@ enum values. Strings are compared casefolded, numbers numerically and lists in a
 Collection asks for one ```` ```python ```` block and keeps the last one in the reply.
 Collection never runs code.
 
+Collection also records each reply's length in tokens, reasoning included. `--tokens REF CAND`
+compares the totals of two answer files, with a bootstrap interval over tasks. It gives no
+verdict. It is there because perplexity scores each token and cannot see a model that takes
+more tokens to reach an answer, which costs time at the same tokens a second. One task
+(`c044`) reasons for 3,400 to 8,200 tokens on every setting, the reference included, and so
+sits near the default reply budget of 8,192: on the 8-bit setting it ran out of budget in 2 of
+8 attempts. Two collections on the reference differ by 5% in total length, with an interval of
+about 10 points either way, so only a large shift shows.
+
 Running needs `--sandbox` and refuses without it. Both sandboxes are available on the
 machine that built this:
 
@@ -177,6 +186,7 @@ python3 toolcalls.py --compare tools-ref.jsonl tools-cand.jsonl          # exit 
 python3 coding.py    $URL $KEY code-cand.jsonl --label ring-opt1
 python3 coding.py    --run code-cand.jsonl code-cand-res.jsonl --sandbox docker
 python3 coding.py    --compare code-ref-res.jsonl code-cand-res.jsonl    # exit 0 / 1
+python3 coding.py    --tokens code-ref.jsonl code-cand.jsonl             # reply length, no verdict
 ```
 
 ### Decode-path settings
