@@ -1,0 +1,44 @@
+--- a/vllm/distributed/device_communicators/b12x_roce_all_reduce.py
++++ b/vllm/distributed/device_communicators/b12x_roce_all_reduce.py
+@@ -7,6 +7,13 @@
+ all-reduce is one launch that a CUDA graph can replay. Messages it cannot carry
+ (over 1 MiB, or not a multiple of 16 bytes) go to NCCL as before; that choice
+ depends only on shape and dtype, so every rank makes it alike.
++
++`VLLM_ALLREDUCE_B12X_ROCE_RING=1` is for Sparks cabled in a ring with no switch:
++each rank then connects only its two neighbours, and on four ranks a BF16
++all-reduce is b12x's two-step neighbour exchange instead of a write to every
++peer. Set it on every rank or on none. The RDMA devices come from
++`B12X_ROCE_HCA` or `NCCL_IB_HCA`, which must list the functions of both cabled
++ports.
+ """
+ 
+ import os
+@@ -23,6 +30,7 @@
+ 
+ ENABLED = os.environ.get("VLLM_ALLREDUCE_B12X_ROCE", "0") == "1"
+ _MAX_BYTES = int(os.environ.get("VLLM_ALLREDUCE_B12X_ROCE_MAX_BYTES", str(1 << 20)))
++_RING = os.environ.get("VLLM_ALLREDUCE_B12X_ROCE_RING", "0") == "1"
+ _DTYPES = (torch.bfloat16, torch.float32)
+ 
+ 
+@@ -41,7 +49,7 @@
+         assert roce.is_supported(), "b12x RoCE needs an SM121 GPU and an RDMA device"
+         device = torch.device(device)
+         runtime = roce.AllReduce.from_exchange_group(
+-            exchange_group=cpu_group, device=device, max_size=_MAX_BYTES
++            exchange_group=cpu_group, device=device, max_size=_MAX_BYTES, ring=_RING
+         )
+         query = roce.query_from_runtime(
+             runtime,
+@@ -64,8 +72,9 @@
+         self.plan = plan
+         self.runtime = runtime
+         logger.info(
+-            "TP all-reduces up to %d bytes run on b12x RoCE: rank %d of %d, %d rails.",
++            "TP all-reduces up to %d bytes run on b12x RoCE (%s): rank %d of %d, %d rails.",
+             _MAX_BYTES,
++            "neighbour ring" if _RING else "every peer",
+             runtime.rank,
+             runtime.world_size,
+             runtime.rail_count,

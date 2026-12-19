@@ -4,14 +4,25 @@
 #   docker build -f image/Dockerfile.opt --build-arg PATCHES="0005" -t spark-m5f:ring-0005 image
 #
 # Python only, so it builds in seconds on each node; deploy/build-opt.sh does that.
+#
+# B12X=<revision> first replaces FlashInfer's b12x package with the vendored copy in
+# image/flashinfer (see its README). Patches 0006 and 0011 need it. Nothing is downloaded.
 ARG BASE=spark-m5f:ring
 FROM ${BASE}
 ARG PATCHES
+ARG B12X=""
 COPY opt /tmp/opt
+COPY flashinfer /tmp/flashinfer
 RUN set -eu; test -n "$PATCHES"; \
     S=$(python3 -c 'from pathlib import Path; import vllm; print(Path(vllm.__file__).parent.parent)'); \
-    cd "$S"; \
+    if [ -n "$B12X" ]; then cd /tmp/flashinfer; grep " b12x-$B12X.tar.gz\$" SHA256SUMS | sha256sum -c -; \
+      rm -rf "$S/flashinfer/experimental/b12x" "$S/b12x"; tar -xzf "b12x-$B12X.tar.gz" -C "$S"; \
+      mkdir -p /opt/spark-m5f; rm -rf /opt/spark-m5f/b12x-licences; mv "$S/b12x-licences" /opt/spark-m5f/; \
+      echo "$B12X" > /opt/spark-m5f/b12x-revision; \
+      python3 -m compileall -q "$S/b12x" "$S/flashinfer/experimental/b12x" >/dev/null; fi; \
+    rm -rf /tmp/flashinfer; cd "$S"; \
     for n in $PATCHES; do p=$(ls /tmp/opt/$n-*.patch); echo "applying $p"; \
       patch -p1 --fuzz=0 --no-backup-if-mismatch < "$p"; done; \
     echo "$PATCHES" > /opt/spark-m5f/opt-patches; rm -rf /tmp/opt; \
-    python3 -m compileall -q "$S/vllm/models/mistral" "$S/vllm/model_executor/layers" "$S/vllm/v1/worker/gpu/spec_decode"
+    python3 -m compileall -q "$S/vllm/models/mistral" "$S/vllm/model_executor/layers" "$S/vllm/v1/worker/gpu/spec_decode" \
+      "$S/vllm/distributed"

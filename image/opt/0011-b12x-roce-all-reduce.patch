@@ -1,0 +1,166 @@
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -119,6 +119,16 @@
+         self.symm_mem_comm: SymmMemCommunicator | None = None
+         self.fi_ar_comm: FlashInferAllReduce | None = None
+         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
++        # LAB: see b12x_roce_all_reduce.py. Only the TP group, like the others.
++        from vllm.distributed.device_communicators import b12x_roce_all_reduce as roce
++
++        self.roce_ar_comm: roce.B12xRoceAllReduce | None = None
++        if (
++            roce.ENABLED
++            and self.world_size > 1
++            and unique_name.split(":")[0] == "tp"
++        ):
++            self.roce_ar_comm = roce.B12xRoceAllReduce(self.cpu_group, self.device)
+         self.aiter_ar_comm: AiterCustomAllreduce | None = None
+         self.use_aiter_ag_rs: bool = False
+         self.use_aiter_tp_all_gather: bool = False
+@@ -434,6 +444,9 @@
+             out = qr_comm.quick_all_reduce(input_)
+             assert out is not None
+             return out
++        roce_ar_comm = self.roce_ar_comm
++        if roce_ar_comm is not None and roce_ar_comm.should_use(input_):
++            return roce_ar_comm.all_reduce(input_)
+         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
+         if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
+             return fi_pcie_ipc_ar_comm.all_reduce(input_)
+@@ -909,6 +922,9 @@
+         if self.fi_ar_comm is not None:
+             self.fi_ar_comm.destroy()
+             self.fi_ar_comm = None
++        if self.roce_ar_comm is not None:
++            self.roce_ar_comm.destroy()
++            self.roce_ar_comm = None
+         if self.fi_pcie_ipc_ar_comm is not None:
+             self.fi_pcie_ipc_ar_comm.destroy()
+             self.fi_pcie_ipc_ar_comm = None
+--- a/vllm/distributed/parallel_state.py
++++ b/vllm/distributed/parallel_state.py
+@@ -699,6 +699,7 @@
+         # so we don't abstract it into the base class
+         maybe_ca_context = nullcontext()
+         maybe_fi_pcie_ipc_context: AbstractContextManager[Any] = nullcontext()
++        maybe_roce_context: Any = nullcontext()
+         maybe_aiter_ar_context = nullcontext()
+         from vllm.distributed.device_communicators.cuda_communicator import (
+             CudaCommunicator,
+@@ -719,6 +720,9 @@
+                 fi_pcie_ipc_ar_comm = self.device_communicator.fi_pcie_ipc_ar_comm
+                 if fi_pcie_ipc_ar_comm is not None:
+                     maybe_fi_pcie_ipc_context = fi_pcie_ipc_ar_comm.capture()
++                roce_ar_comm = self.device_communicator.roce_ar_comm
++                if roce_ar_comm is not None:
++                    maybe_roce_context = roce_ar_comm.capture()
+ 
+             # Capture each group's own comm. A global lookup would double-capture
+             aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
+@@ -735,6 +739,7 @@
+             torch.cuda.stream(stream),
+             maybe_ca_context,
+             maybe_fi_pcie_ipc_context,
++            maybe_roce_context,
+             maybe_aiter_ar_context,
+         ):
+             yield graph_capture_context
+--- /dev/null
++++ b/vllm/distributed/device_communicators/b12x_roce_all_reduce.py
+@@ -0,0 +1,96 @@
++# SPDX-License-Identifier: Apache-2.0
++"""LAB: small TP all-reduces between DGX Sparks through b12x.comm.roce.
++
++`VLLM_ALLREDUCE_B12X_ROCE=1` turns it on for the TP group when its ranks are on
++different machines. One GPU kernel writes the message into pinned memory, a CPU
++proxy RDMA-writes it to every peer, and the same kernel sums what arrives, so an
++all-reduce is one launch that a CUDA graph can replay. Messages it cannot carry
++(over 1 MiB, or not a multiple of 16 bytes) go to NCCL as before; that choice
++depends only on shape and dtype, so every rank makes it alike.
++"""
++
++import os
++from contextlib import contextmanager
++from typing import Any
++
++import torch
++from torch.distributed import ProcessGroup
++
++from vllm.distributed.parallel_state import in_the_same_node_as
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++ENABLED = os.environ.get("VLLM_ALLREDUCE_B12X_ROCE", "0") == "1"
++_MAX_BYTES = int(os.environ.get("VLLM_ALLREDUCE_B12X_ROCE_MAX_BYTES", str(1 << 20)))
++_DTYPES = (torch.bfloat16, torch.float32)
++
++
++class B12xRoceAllReduce:
++    def __init__(self, cpu_group: ProcessGroup, device: int | str | torch.device):
++        self.runtime: Any | None = None
++        if all(in_the_same_node_as(cpu_group, source_rank=0)):
++            return
++        from b12x.comm import roce
++        from b12x.comm.roce import _preparation
++        from b12x.preparation.session import PreparationSession
++        from b12x.preparation.types import PreparedCall
++
++        # No fallback past this point: a rank that quietly used NCCL while its
++        # peers used this would hang the lane.
++        assert roce.is_supported(), "b12x RoCE needs an SM121 GPU and an RDMA device"
++        device = torch.device(device)
++        runtime = roce.AllReduce.from_exchange_group(
++            exchange_group=cpu_group, device=device, max_size=_MAX_BYTES
++        )
++        query = roce.query_from_runtime(
++            runtime,
++            surface="AllReduce.all_reduce",
++            call={"dtypes": ("bfloat16", "float32")},
++            topology="roce_rdma",
++            peer_hosts=tuple(f"rank-{r}" for r in range(runtime.world_size)),
++        )
++        plan = roce.plan(query, runtime=runtime)
++        seeds = [torch.zeros(16 // d.itemsize, dtype=d, device=device) for d in _DTYPES]
++
++        def prepare(state: Any) -> PreparedCall:
++            calls = [_preparation.prepared_call(state, inp=seed) for seed in seeds]
++            return PreparedCall(run=lambda: [call.run() for call in calls])
++
++        with PreparationSession(
++            device=device, autotune=False, compile_workers=2
++        ) as session:
++            session.prepare((plan.request(name="roce", prepare_call=prepare),))
++        self.plan = plan
++        self.runtime = runtime
++        logger.info(
++            "TP all-reduces up to %d bytes run on b12x RoCE: rank %d of %d, %d rails.",
++            _MAX_BYTES,
++            runtime.rank,
++            runtime.world_size,
++            runtime.rail_count,
++        )
++
++    def should_use(self, inp: torch.Tensor) -> bool:
++        return (
++            self.runtime is not None
++            and inp.dtype in _DTYPES
++            and self.runtime.should_allreduce(inp)
++        )
++
++    def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
++        assert self.runtime is not None
++        return self.runtime.all_reduce(inp, plan=self.plan)
++
++    @contextmanager
++    def capture(self):
++        if self.runtime is None:
++            yield
++            return
++        with self.runtime.capture():
++            yield
++
++    def destroy(self) -> None:
++        if self.runtime is not None:
++            self.runtime.close()
++            self.runtime = None

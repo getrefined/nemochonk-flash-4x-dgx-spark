@@ -60,6 +60,7 @@ ring_env() {
   e+=" -e NCCL_IB_SUBNET_AWARE_ROUTING=1 -e NCCL_IB_SUBNET_PREFIX_LEN=24 -e NCCL_CROSS_NIC=1"
   e+=" -e NCCL_MIN_NCHANNELS=$CHANNELS -e NCCL_MAX_NCHANNELS=$CHANNELS"
   e+=" -e NCCL_IB_HCA==$(all_hcas "$r")"
+  e+=" -e B12X_ROCE_HCA=$(all_hcas "$r")"   # the same devices for b12x's RDMA all-reduce, when an image has it
   case $PROFILE in
     graph) e+=" -e NCCL_IB_MERGE_NICS=0 -e NCCL_GRAPH_FILE=/nccl-graph.xml -v $STATE_DIR/nccl-graph.xml:/nccl-graph.xml:ro" ;;
     merged) e+=" -e NCCL_IB_MERGE_NICS=1" ;;

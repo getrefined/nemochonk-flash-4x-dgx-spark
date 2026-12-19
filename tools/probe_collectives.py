@@ -257,8 +257,15 @@ def main() -> None:
     deltas = {dev: {k: v - counters_start[dev][k] for k, v in values.items()}
               for dev, values in counters_end.items()}
     library = loaded_nccl()
+    # Which path small all-reduces took: b12x's RDMA all-reduce if this image has it and it is on.
+    roce = getattr(group.device_communicator, "roce_ar_comm", None)
+    runtime = getattr(roce, "runtime", None)
+    roce_path = None if runtime is None else {
+        "ring": bool(getattr(runtime, "ring", False)), "rails": int(runtime.rail_count),
+        "one_token_bf16": bool(roce.should_use(torch.zeros(1, WIDTH, dtype=torch.bfloat16, device=device)))}
     destroy_distributed_environment()
     print(json.dumps({"rank": rank, "world_size": n, "passed": True, "nccl": library,
+                      "roce_all_reduce": roce_path,
                       "checks": len(checks), "numerics": numerics, "repeats": repeats, "timings": timings,
                       "rdma_counter_deltas": deltas}), flush=True)
 
