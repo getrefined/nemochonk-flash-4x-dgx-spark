@@ -75,6 +75,9 @@ def main() -> None:
     parser.add_argument("--master-port", type=int, required=True)
     parser.add_argument("--numerics", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--repeat", type=int, default=0,
+                        help="all-reduce the same random BF16 input this many times and count "
+                             "the distinct results (1 means the sum repeats bit for bit)")
     parser.add_argument("--lengths", type=int, nargs="+",
                         default=[WIDTH, 4 * WIDTH, 16 * WIDTH, 256 * WIDTH, 2048 * WIDTH])
     args = parser.parse_args()
@@ -183,6 +186,29 @@ def main() -> None:
                         observed.view(torch.uint8).numpy().tobytes()).hexdigest()})
                 del local
 
+    repeats = []
+    if args.repeat:
+        for tokens in (1, 2, 64, 1024):
+            generator = torch.Generator().manual_seed(1000 + rank)
+            local = torch.randn(tokens, WIDTH, generator=generator).to(torch.bfloat16).to(device)
+            seen = set()
+            for _ in range(args.repeat):
+                observed = group.all_reduce(local.clone())
+                seen.add(hashlib.sha256(observed.cpu().view(torch.uint8).numpy().tobytes()).hexdigest())
+            graph = torch.cuda.CUDAGraph()
+            with graph_capture(device=device) as context:
+                with torch.cuda.graph(graph, stream=context.stream):
+                    captured = group.all_reduce(local)
+            replayed = set()
+            for _ in range(args.repeat):
+                graph.replay()
+                torch.cuda.synchronize()
+                replayed.add(hashlib.sha256(captured.cpu().view(torch.uint8).numpy().tobytes()).hexdigest())
+            repeats.append({"tokens": tokens, "distinct_results": len(seen),
+                            "distinct_results_in_graph": len(replayed),
+                            "graph_matches_eager": replayed <= seen})
+            del graph, captured, local
+
     timings = []
     if args.benchmark:
         for dtype in (torch.bfloat16, torch.float32):
@@ -233,7 +259,7 @@ def main() -> None:
     library = loaded_nccl()
     destroy_distributed_environment()
     print(json.dumps({"rank": rank, "world_size": n, "passed": True, "nccl": library,
-                      "checks": len(checks), "numerics": numerics, "timings": timings,
+                      "checks": len(checks), "numerics": numerics, "repeats": repeats, "timings": timings,
                       "rdma_counter_deltas": deltas}), flush=True)
 
 
