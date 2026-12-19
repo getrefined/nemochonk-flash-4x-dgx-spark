@@ -9,7 +9,7 @@ Face (revision `179060d3`, Apache-2.0), which keeps the numbering.
 |---|---|---|---|
 | 0004 | vLLM pull request 75384: prefer the b12x kernel for MXFP8 linears on SM12x | none (only matters once a layer is MXFP8) | no |
 | 0005 | vLLM pull request 75378: the drafter may use a quantised copy of the output layer | `MTP_HEAD=nvfp4` | drafts only; accepted tokens are still checked by the full model |
-| 0006 | b12x expert kernel with the model's clamped ReLU² activation. Cannot run on this image: it passes `relu2_clamp_scale`, which the b12x in stock FlashInfer 0.7.7 does not have (checked 2026-12-19), so it needs the vendored b12x (`B12X=cb71676c`, see `image/flashinfer`) | `--moe-backend` | not measured |
+| 0006 | b12x expert kernel with the model's clamped ReLU² activation. Needs the vendored b12x (`B12X=cb71676c`, see `image/flashinfer`). It runs the experts with MXFP8 activations (W4A8) | `--moe-backend b12x` | yes; measured, no gain for one user, runs do not repeat; not adopted |
 | 0008 | Convert the BF16 trunk to MXFP8 while loading | `VLLM_ML5_TRUNK=mxfp8` | yes, lossy |
 | 0009 | Small-batch BF16 GEMM kernel on SM12x for the router and decay projections | none | to be measured |
 | 0010 | Convert the linear-attention projections to MXFP8 as well (needs 0008) | `VLLM_ML5_GDP=mxfp8` | yes, lossy |

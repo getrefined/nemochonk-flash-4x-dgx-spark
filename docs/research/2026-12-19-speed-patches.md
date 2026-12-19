@@ -54,9 +54,9 @@ to vLLM's `ll_bf16` kernel on SM12x. Same method as the table above.
 - It repeats: two captures are the same file. Mean acceptance 2.46.
 - Largest single change in a log-probability: 0.45 nats.
 
-Patch 0006 (b12x experts) was not measured: it passes `relu2_clamp_scale` to b12x, and the
-b12x in the image's stock FlashInfer 0.7.7 has no clamped ReLU² support. It needs the recipe's
-FlashInfer fork.
+Patch 0006 (b12x experts) could not run on the stock image: it passes `relu2_clamp_scale` to
+b12x, and the b12x in FlashInfer 0.7.7 has no clamped ReLU². It is measured below with the
+vendored b12x.
 
 ## RDMA all-reduce on the ring (0011 with 0103)
 
@@ -140,6 +140,26 @@ tokens instead of three. No weight or activation is quantised.
 - **Heat is the cost.** Twenty seconds into a sixteen-user load, before pinning, the hottest
   sensor read 93 C on rank 0 and 84 to 87 C on the others. The temperature under load with
   the threads pinned was not captured (the sample was taken after the load ended).
+
+## The b12x expert kernel (0006)
+
+Image `ring-b12x` (`B12X=cb71676c deploy/build-opt.sh "0102 0005 0006" spark-m5f:ring-b12x`),
+started with `EXTRA_ARGS="--moe-backend b12x"`. The engine reports
+`B12xExperts [w=mxfp4, a=mxfp8]` for all 37 expert layers: b12x quantises the activations
+going into the experts to MXFP8 (W4A8), where Humming on this chip keeps them in BF16
+(`a=none`, W4A16). So this is not the same-precision kernel swap it was expected to be.
+
+| Setting | Image | 1 user, tok/s | 4 users | 16 users | Top-1 agreement | NLL change, nats/token | KL (top 20) | Retrieval |
+|---|---|---|---|---|---|---|---|---|
+| Draft head, Humming experts | `ring-dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
+| Draft head, b12x experts | `ring-b12x` | 27.0 | 80.9 | 187.5 | 98.12% | +0.00488 | 0.002070 | 5 of 5 |
+
+- **No gain for one user or sixteen** (-4% and -2%); +7% for four.
+- **It does not repeat:** two captures of the same prompts differ. The repeatable mode here
+  only covers Humming.
+- The NLL change is the size of the MXFP8 trunk's. Mean acceptance 2.39.
+- Not adopted. Whether W4A8 is closer to what Mistral's own engine computes on datacenter
+  Blackwell than Humming's W4A16 is has not been checked.
 
 Not measured here: task-level accuracy (these are per-token scores on six short prompts),
 tool-call validity under the lossy settings, and retrieval beyond 120K with them.
