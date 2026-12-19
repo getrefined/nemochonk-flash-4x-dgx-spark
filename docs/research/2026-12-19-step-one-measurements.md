@@ -71,3 +71,43 @@ One user three times, then four and sixteen users. Acceptance from the engine's 
 - For many users both parts matter: at sixteen users the fixed part is still half the step.
 - Keep two draft tokens.
 - Prefill needs kernel work, not settings.
+
+## The two new patches (image `ring-s1`)
+
+`ring-s1` is `ring-fast` plus patches 0104 and 0105. Same settings as above, two draft tokens.
+
+### 0104, fused linear-attention decode kernel
+
+| | 1 user | 4 users | 16 users | Acceptance | Prefill at 120K | Retrieval |
+|---|---|---|---|---|---|---|
+| `ring-fast` | 32.0 | 89.6 | 207.7 | 2.12 | 2,123 | 5 of 5 |
+| `ring-s1`, `VLLM_ML5_GDP_FUSED_DECODE=1` | 33.3 | 93.4 | 209.0 | 2.21 | 2,124 | 5 of 5 |
+| Change | +4.1% | +4.2% | +0.6% | | none | |
+
+- A one-user step falls from 65.4 to about 63.7 ms, so the kernel saves about 1.7 ms a step.
+- Prefill does not change, as expected: the kernel only runs on decode and verify windows.
+- **Accuracy is not yet measured.** The scoring capture is byte-identical to `ring-fast`, but
+  that proves nothing here. The capture scores a prompt in one prefill pass, and this kernel
+  never runs in prefill. The patch computes the gates inside the kernel, so decode output can
+  differ in the last bits. A decode-path check is being added to `tools/gate` for this.
+- The tile size was left at its default. A sweep (`VLLM_ML5_GDP_FUSED_DECODE_BV`) is still to
+  do; sixteen users is where it could matter.
+
+### 0105, batch-sharded sampling
+
+**Does not start on the ring.** Warm-up fails in `all_to_all_vocab_shards` with an NCCL error:
+a queue pair between two Sparks that are not neighbours times out.
+
+- Sharded sampling sends each rank's slice of the logits straight to the rank that will
+  sample that request, so every rank must reach every other rank.
+- In a four-node ring each Spark is cabled to two neighbours. The Spark opposite has no
+  RDMA path. NCCL's ring all-reduce and all-gather only ever talk to neighbours, which is why
+  nothing else has hit this.
+- Ways forward, in order of preference:
+  1. **The switch.** Every pair is reachable and the patch should work unchanged. Retest then.
+  2. A ring version of the exchange: two rounds between neighbours, the second relaying the
+     opposite rank's slice. A day of work for a gain upstream only reports at large batches.
+  3. Routing between opposite Sparks through a neighbour. RoCE v2 can be routed, but the
+     middle Spark would forward in software. Not tried.
+- The patch stays in the image. It does nothing unless `--enable-batch-sharded-sampling` is
+  passed.
