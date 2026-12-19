@@ -5,7 +5,8 @@
 # reference path: Mistral's weights as shipped, BF16 trunk and head, no speculative decoding.
 #   deploy/serve.sh            start      deploy/serve.sh stop      deploy/serve.sh status
 # Settings (environment): MAX_MODEL_LEN (131072), KV_GIB (8), MAX_SEQS (4), MTP (0; N draft tokens),
-#   EXTRA_ENV ("-e K=V ..." for every rank), EXTRA_ARGS (more vllm serve arguments), PROFILE, CHANNELS.
+#   MTP_HEAD (a quantisation for the drafter's copy of the output layer, e.g. nvfp4; needs image/opt 0005),
+#   IMAGE (another image tag for this run), EXTRA_ENV ("-e K=V ..." for every rank), EXTRA_ARGS (more vllm serve arguments), PROFILE, CHANNELS.
 # The API key is read on rank 0 from $STATE_DIR/api.env (mode 600, VLLM_API_KEY=...).
 set -uo pipefail
 source "$(dirname "$(readlink -f "$0")")/lib.sh"
@@ -22,7 +23,8 @@ case "${1:-start}" in
 esac
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-131072}; KV_GIB=${KV_GIB:-8}; MAX_SEQS=${MAX_SEQS:-4}; MTP=${MTP:-0}
 [ "$PROFILE" != graph ] || write_graphs
-SPEC=""; [ "$MTP" = 0 ] || SPEC="--speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP}'"
+HEAD=""; [ -z "${MTP_HEAD:-}" ] || HEAD=",\"draft_lm_head_quantization\":\"$MTP_HEAD\""
+SPEC=""; [ "$MTP" = 0 ] || SPEC="--speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP$HEAD}'"
 for r in 3 2 1 0; do
   API="--headless"; ENVF=""
   [ "$r" != 0 ] || { API="--host ${NODE_CONTROL_IP[0]} --port $API_PORT"; ENVF="--env-file $STATE_DIR/api.env"; }

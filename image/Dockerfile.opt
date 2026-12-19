@@ -1,0 +1,17 @@
+# One or more optimisation patches on top of the serving image, as its own tag, so that every
+# speed change can be measured against the reference path and switched off.
+#
+#   docker build -f image/Dockerfile.opt --build-arg PATCHES="0005" -t spark-m5f:ring-0005 image
+#
+# Python only, so it builds in seconds on each node; deploy/build-opt.sh does that.
+ARG BASE=spark-m5f:ring
+FROM ${BASE}
+ARG PATCHES
+COPY opt /tmp/opt
+RUN set -eu; test -n "$PATCHES"; \
+    S=$(python3 -c 'from pathlib import Path; import vllm; print(Path(vllm.__file__).parent.parent)'); \
+    cd "$S"; \
+    for n in $PATCHES; do p=$(ls /tmp/opt/$n-*.patch); echo "applying $p"; \
+      patch -p1 --fuzz=0 --no-backup-if-mismatch < "$p"; done; \
+    echo "$PATCHES" > /opt/spark-m5f/opt-patches; rm -rf /tmp/opt; \
+    python3 -m compileall -q "$S/vllm/models/mistral" "$S/vllm/model_executor/layers" "$S/vllm/v1/worker/gpu/spec_decode"

@@ -2,7 +2,9 @@
 HERE=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 SITE=${SITE:-$HERE/cluster.local.env}
 [ -f "$SITE" ] || { echo "missing $SITE: copy deploy/cluster.example.env and edit it" >&2; exit 2; }
+_IMAGE=${IMAGE:-}
 source "$SITE"
+BASE_IMAGE=$IMAGE; IMAGE=${_IMAGE:-$IMAGE}   # IMAGE in the environment selects another tag for one run
 N=${#NODE_SSH[@]}
 [ "$N" = 4 ] || { echo "this ring profile is for four nodes" >&2; exit 2; }
 CHANNELS=${CHANNELS:-4}

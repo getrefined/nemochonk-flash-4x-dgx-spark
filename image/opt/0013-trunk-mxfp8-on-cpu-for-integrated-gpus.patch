@@ -1,0 +1,56 @@
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -729,6 +729,32 @@
+     return torch.exp2(torch.ceil(torch.log2(amax.clamp_min(2.0**-100) / 448)))
+ 
+ 
++def _synthesize_mxfp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """A BF16 weight as MXFP8. Where CPU and GPU share one memory (DGX Spark) it stays
++    on the CPU, so the loader gets CPU tensors exactly as for an unconverted weight."""
++    if not torch.cuda.get_device_properties().is_integrated:
++        return quantize_weight_to_mxfp8(weight, _mxfp8_weight_scale(weight))
++    weight = weight.cpu()
++    scale = _mxfp8_weight_scale(weight)
++    blocks = weight.float().unflatten(-1, (-1, 32)).div_(scale.unsqueeze(-1))
++    finfo = torch.finfo(MXFP8_VALUE_DTYPE)
++    qweight = blocks.clamp_(finfo.min, finfo.max).flatten(-2).to(MXFP8_VALUE_DTYPE)
++    return qweight, mxfp8_scale_exponents(scale)
++
++
++def _trace_load(count: int, name: str) -> None:
++    if os.environ.get("VLLM_ML5_TRACE_LOAD") != "1" or count % 400:
++        return
++    with open("/proc/meminfo") as f:
++        free = next(int(x.split()[1]) for x in f if x.startswith("MemAvailable"))
++    print(
++        f"ML5 load {count}: {name} | available {free / 1e6:.1f} GB, torch "
++        f"allocated {torch.cuda.memory_allocated() / 1e9:.1f} reserved "
++        f"{torch.cuda.memory_reserved() / 1e9:.1f} GB",
++        flush=True,
++    )
++
++
+ def prepare_ml5_weights(
+     root: nn.Module,
+     packed_modules_mapping: dict[str, list[str]],
+@@ -748,7 +774,8 @@
+                 gdp_layers.update(f"{parent}{dot}{shard}" for shard in shards)
+ 
+     pending: dict[str, dict[str, torch.Tensor]] = {}
+-    for raw_name, tensor in weights:
++    for count, (raw_name, tensor) in enumerate(weights):
++        _trace_load(count, raw_name)
+         mapped_name = map_name(raw_name)
+         if mapped_name is None:
+             continue
+@@ -756,9 +783,7 @@
+         if layer not in mxfp8_layers:
+             yield mapped_name, tensor
+         elif (_TRUNK_TO_MXFP8 or layer in gdp_layers) and leaf == "weight":
+-            qweight, qscale = quantize_weight_to_mxfp8(
+-                tensor, _mxfp8_weight_scale(tensor)
+-            )
++            qweight, qscale = _synthesize_mxfp8(tensor)
+             yield f"{layer}.weight", qweight
+             yield f"{layer}.weight_scale", qscale
+         elif layer not in pending:
