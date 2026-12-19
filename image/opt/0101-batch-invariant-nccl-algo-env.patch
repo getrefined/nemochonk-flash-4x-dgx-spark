@@ -1,0 +1,17 @@
+--- a/vllm/model_executor/determinism/batch_invariant.py
++++ b/vllm/model_executor/determinism/batch_invariant.py
+@@ -1610,7 +1610,13 @@
+                 # with the NCCL_PROTO above, collectives not named here end up with
+                 # no algorithm and fail with ncclInvalidUsage. Re-enable Ring and
+                 # Tree for all collectives, then pin AllReduce to Tree.
+-                "NCCL_ALGO": "ring,tree;allreduce:tree",
++                # A switchless ring of nodes has no link for a tree: there, set
++                # VLLM_BATCH_INVARIANT_NCCL_ALGO=ring. A ring all-reduce repeats bit
++                # for bit from run to run (measured); whether its result is also
++                # independent of the rest of the batch has not been checked.
++                "NCCL_ALGO": os.environ.get(
++                    "VLLM_BATCH_INVARIANT_NCCL_ALGO", "ring,tree;allreduce:tree"
++                ),
+                 "NCCL_NTHREADS": "1",
+                 "NCCL_SOCKET_NTHREADS": "1",
+             }
