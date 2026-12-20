@@ -1,0 +1,27 @@
+spark-m5f
+Copyright 2026 the spark-m5f authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository holds no model weights. The model it serves,
+mistralai/NemoChonk-Flash-422B-A24B-Preview, is under Mistral's own licence.
+
+It includes or adapts work from these projects. Each keeps its own licence and
+copyright; the README beside each part gives the revision and what was changed.
+
+- willyb23/NemoChonk-Flash-422B-four-DGX-Spark-vLLM (Apache-2.0)
+  image/patches and image/opt patches 0004 to 0013, unchanged. deploy/serve.sh and
+  deploy/cool.sh are adapted from its start-rank.sh and cool.sh.
+- ericlewis/spark-nemochonk (Apache-2.0)
+  image/opt patches 0201 to 0204, ported in part.
+- mistral/Mistral5-NemoChonk-Preview, pull request 15
+  image/opt patch 0104, without its test file.
+- vLLM pull requests 75378, 75384 and 75713 (Apache-2.0)
+  image/opt patches 0005, 0004 and 0105.
+- christopherowen/spark-ds41f (Apache-2.0)
+  image/nccl patches 0001 to 0004 for NVIDIA/nccl, unchanged. Patch 0001 is by
+  Stanislav Bardyuk; patches 0002 to 0004 are by Christopher Owen.
+- local-inference-lab/flashinfer, the b12x package (Apache-2.0, with BSD-3-Clause and MIT
+  parts as its own NOTICE lists)
+  image/flashinfer/b12x-cb71676c.tar.gz, with its licence files inside the archive.
+  image/opt patch 0109 changes one function of it.
