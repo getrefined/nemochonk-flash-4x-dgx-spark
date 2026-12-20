@@ -1,0 +1,134 @@
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -505,7 +505,10 @@
+                     shared_output = maybe_scatter_sublayer(
+                         self.mlp.shared_experts, shared_output, scatter
+                     )
+-                if reduce_update:
++                if routed_output is None:
++                    # Sharded latent up-projection: one tensor holds both outputs.
++                    update, extra_update = shared_output, None
++                elif reduce_update:
+                     update, extra_update = shared_output, routed_output
+                 else:
+                     update, extra_update = routed_output, shared_output
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -12,6 +12,7 @@
+ from transformers import PreTrainedConfig
+ 
+ from vllm.config import VllmConfig
++from vllm.distributed import tensor_model_parallel_all_reduce
+ from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
+ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+ from vllm.model_executor.layers.fused_moe.config import (
+@@ -22,7 +23,7 @@
+ )
+ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.layernorm import RMSNorm
+-from vllm.model_executor.layers.linear import ReplicatedLinear
++from vllm.model_executor.layers.linear import ReplicatedLinear, RowParallelLinear
+ from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
+ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
+ from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
+@@ -189,6 +190,15 @@
+     return quant_config if wanted else None
+ 
+ 
++# LAB: VLLM_ML5_LATENT_UP_SHARD=1 splits the latent up-projection across the TP
++# ranks by its input (latent) dimension. Each rank then reads a 1/tp slice of the
++# weight and produces a partial sum, which is added to the shared experts' partial
++# sum before that sum's all-reduce, so no collective is added. Same weights, a
++# different summation order. The down-projection cannot be treated this way: the
++# routed experts need the whole latent on every rank.
++_LATENT_UP_SHARD = os.environ.get("VLLM_ML5_LATENT_UP_SHARD", "") == "1"
++
++
+ class MistralLatentMoE(nn.Module):
+     """Shortcut latent MoE with clamped squared-ReLU routed & shared experts."""
+ 
+@@ -239,13 +249,29 @@
+             prefix=f"{prefix}.routed_expert_down_proj",
+         )
+         self.routed_expert_norm = RMSNorm(latent_size, eps=config.rms_norm_eps)
+-        self.routed_expert_up_proj = ReplicatedLinear(
+-            latent_size,
+-            hidden_size,
+-            bias=False,
+-            quant_config=_latent_quant_config(quant_config, "UP"),
+-            prefix=f"{prefix}.routed_expert_up_proj",
+-        )
++        # Whether this module all-reduces the summed partial outputs itself (the
++        # caller does it when it fuses the all-reduce with the residual write).
++        self.up_sharded = _LATENT_UP_SHARD
++        self.reduce_combined = reduce_results
++        self.routed_expert_up_proj: ReplicatedLinear | RowParallelLinear
++        if self.up_sharded:
++            self.routed_expert_up_proj = RowParallelLinear(
++                latent_size,
++                hidden_size,
++                bias=False,
++                input_is_parallel=False,
++                reduce_results=False,
++                quant_config=_latent_quant_config(quant_config, "UP"),
++                prefix=f"{prefix}.routed_expert_up_proj",
++            )
++        else:
++            self.routed_expert_up_proj = ReplicatedLinear(
++                latent_size,
++                hidden_size,
++                bias=False,
++                quant_config=_latent_quant_config(quant_config, "UP"),
++                prefix=f"{prefix}.routed_expert_up_proj",
++            )
+ 
+         scoring_func = getattr(config, "scoring_func", "sigmoid")
+         routed_scale = getattr(config, "routed_scaling_factor", 1.0)
+@@ -289,7 +315,7 @@
+             clamp_scale=clamp_scale,
+             quant_config=quant_config,
+             prefix=f"{prefix}.shared_experts",
+-            reduce_results=reduce_results,
++            reduce_results=reduce_results and not self.up_sharded,
+         )
+ 
+     def forward(
+@@ -300,7 +326,9 @@
+         *,
+         scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
+         gather_routed: Callable[[torch.Tensor], torch.Tensor] | None = None,
+-    ) -> tuple[torch.Tensor, torch.Tensor]:
++    ) -> tuple[torch.Tensor | None, torch.Tensor]:
++        """Returns (routed, shared). With the up-projection sharded, routed is None
++        and shared holds both: reduced here, or partial for the caller to reduce."""
+         if gather_routed is not None:
+             router_logits = local_router_logits(self.gate, router_input)
+             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+@@ -314,4 +342,14 @@
+         routed_output = self.routed_expert_norm(routed_output)
+         routed_output, _ = self.routed_expert_up_proj(routed_output)
+         shared_output = self.shared_experts(ffn_input)
++        if self.up_sharded:
++            if scatter is not None or gather_routed is not None:
++                raise RuntimeError(
++                    "VLLM_ML5_LATENT_UP_SHARD does not support the sequence-parallel "
++                    "residual path"
++                )
++            combined = shared_output + routed_output
++            if self.reduce_combined:
++                combined = tensor_model_parallel_all_reduce(combined)
++            return None, combined
+         return routed_output, shared_output
+--- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+@@ -183,7 +183,9 @@
+             else:
+                 routed_in = normed_ffn
+             routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in)
+-            ffn_out = routed_out + shared_out
++            # routed_out is None when the latent up-projection is sharded: shared_out
++            # then holds both outputs, already all-reduced.
++            ffn_out = shared_out if routed_out is None else routed_out + shared_out
+         else:
+             ffn_out = self.mlp(normed_ffn)
+         return ffn_out, residual

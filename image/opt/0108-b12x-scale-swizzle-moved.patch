@@ -1,0 +1,71 @@
+--- a/vllm/utils/b12x.py
++++ b/vllm/utils/b12x.py
+@@ -68,6 +68,20 @@
+     return _get_submodule("b12x._lib.intrinsics")
+ 
+ 
++def b12x_swizzle_block_scale(scale: torch.Tensor) -> torch.Tensor:
++    """Swizzle block scales into b12x's kernel layout. Newer b12x keeps the
++    Torch helpers in `_lib.intrinsics.reference` and no longer re-exports them
++    from `_lib.intrinsics`."""
++    intrinsics = get_b12x_intrinsics()
++    assert intrinsics is not None
++    swizzle = getattr(intrinsics, "swizzle_block_scale", None)
++    if swizzle is None:
++        swizzle = importlib.import_module(
++            "b12x._lib.intrinsics.reference"
++        ).swizzle_block_scale
++    return swizzle(scale)
++
++
+ def get_b12x_mxfp8_linear() -> ModuleType | None:
+     return _get_submodule("b12x.gemm.mxfp8_linear")
+ 
+--- a/vllm/model_executor/kernels/linear/mxfp4/b12x.py
++++ b/vllm/model_executor/kernels/linear/mxfp4/b12x.py
+@@ -15,6 +15,7 @@
+     get_b12x_blockscaled as _import_b12x_blockscaled,
+ )
+ from vllm.utils.b12x import get_b12x_intrinsics as _import_b12x_intrinsics
++from vllm.utils.b12x import b12x_swizzle_block_scale
+ 
+ from .base import MxFp4LinearKernel, MxFp4LinearLayerConfig
+ 
+@@ -72,12 +73,10 @@
+         return True, None
+ 
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+-        intrinsics = _import_b12x_intrinsics()
+-        assert intrinsics is not None
+         replace_parameter(
+             layer,
+             "weight_scale",
+-            intrinsics.swizzle_block_scale(layer.weight_scale.data),
++            b12x_swizzle_block_scale(layer.weight_scale.data),
+         )
+         layer.b12x_warmup_provider = self
+ 
+--- a/vllm/model_executor/kernels/linear/nvfp4/b12x.py
++++ b/vllm/model_executor/kernels/linear/nvfp4/b12x.py
+@@ -19,6 +19,7 @@
+     get_b12x_blockscaled as _import_b12x_blockscaled,
+ )
+ from vllm.utils.b12x import get_b12x_intrinsics as _import_b12x_intrinsics
++from vllm.utils.b12x import b12x_swizzle_block_scale
+ 
+ from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
+ 
+@@ -80,12 +81,10 @@
+         return True, None
+ 
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+-        intrinsics = _import_b12x_intrinsics()
+-        assert intrinsics is not None
+         replace_parameter(
+             layer,
+             "weight_scale",
+-            intrinsics.swizzle_block_scale(layer.weight_scale.data),
++            b12x_swizzle_block_scale(layer.weight_scale.data),
+         )
+         layer.b12x_warmup_provider = self
+ 
