@@ -1,4 +1,4 @@
-# spark-m5f
+# nemochonk-flash-4x-dgx-spark
 
 Mistral 5 Flash (`mistralai/NemoChonk-Flash-422B-A24B-Preview`, 422B total / 24B active) on four
 NVIDIA DGX Sparks.
