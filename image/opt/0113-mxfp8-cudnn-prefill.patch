@@ -1,0 +1,75 @@
+--- a/vllm/model_executor/kernels/linear/mxfp8/b12x.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/b12x.py
+@@ -3,13 +3,21 @@
+ 
+ from __future__ import annotations
+ 
++import os
++
+ import torch
+ 
+ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+     MXFP8_BLOCK_SIZE,
+     MXFP8_SCALE_DTYPE,
+     MXFP8_VALUE_DTYPE,
++    mxfp8_e4m3_quantize,
++    swizzle_mxfp8_scale,
+ )
++from vllm.utils import flashinfer as vllm_flashinfer
++
++_CUDNN_PREFILL_M = int(os.environ.get("VLLM_ML5_MXFP8_CUDNN_PREFILL_M", "0"))
++_CUDNN_PREFILL_BACKEND = os.environ.get("VLLM_ML5_MXFP8_PREFILL_BACKEND", "cudnn")
+ from vllm.model_executor.utils import replace_parameter
+ from vllm.platforms import current_platform
+ from vllm.utils.b12x import B12xWarmupUnit, reuse_packed_weight_storage
+@@ -31,6 +39,31 @@
+     input_2d = x.reshape(-1, x.shape[-1]).contiguous()
+     output_shape = [*x.shape[:-1], int(packed_weight.out_features)]
+ 
++    cudnn_scale = getattr(layer, "_cudnn_mxfp8_weight_scale", None)
++    if (
++        _CUDNN_PREFILL_M > 0
++        and cudnn_scale is not None
++        and input_2d.shape[0] >= _CUDNN_PREFILL_M
++    ):
++        input_mxfp8, input_scale = mxfp8_e4m3_quantize(
++            input_2d, is_sf_swizzled_layout=True
++        )
++        w_vals = packed_weight.weight.values
++        w_2d = w_vals[:, :, 0] if w_vals.ndim == 3 else w_vals
++        if not w_2d.is_contiguous():
++            w_2d = w_2d.contiguous()
++        output = vllm_flashinfer.mm_mxfp8(
++            input_mxfp8,
++            w_2d.t(),
++            input_scale,
++            cudnn_scale,
++            out_dtype=input_2d.dtype,
++            backend=_CUDNN_PREFILL_BACKEND,
++        )
++        if bias is not None:
++            output = output + bias
++        return output.view(*output_shape)
++
+     mxfp8 = _import_b12x_mxfp8()
+     assert mxfp8 is not None
+     output = mxfp8.mm(
+@@ -100,6 +133,18 @@
+             getattr(layer, "b12x_mxfp8_packed_weight", None),
+             packed_weight,
+         )
++        if (
++            _CUDNN_PREFILL_M > 0
++            and out_features >= 128
++            and in_features >= 128
++            and out_features % 32 == 0
++            and int(packed_weight.padded_in_features) == in_features
++        ):
++            layer._cudnn_mxfp8_weight_scale = swizzle_mxfp8_scale(
++                weight_scale[:out_features, :scale_k].contiguous(),
++                M=out_features,
++                K=in_features,
++            ).contiguous()
+         replace_parameter(layer, "weight", weight.new_empty((0,)))
+         replace_parameter(layer, "weight_scale", weight_scale.new_empty((0,)))
+         layer.b12x_warmup_provider = self

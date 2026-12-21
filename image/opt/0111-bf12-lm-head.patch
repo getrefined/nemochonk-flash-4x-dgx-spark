@@ -1,0 +1,104 @@
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """A layer that compute logits from hidden_stats."""
+ 
++import os
+ from collections.abc import Callable
+ from functools import cache
+ 
+@@ -137,6 +138,78 @@
+             logits = tensor_model_parallel_gather(logits)
+         return logits
+ 
++    def _try_bf12_head(
++        self,
++        lm_head: VocabParallelEmbedding,
++        hidden_states: torch.Tensor,
++        embedding_bias: torch.Tensor | None,
++        out_dtype: torch.dtype,
++    ) -> torch.Tensor | None:
++        """Bit-exact lossless BF12+CSR Tensor-Core GEMV for unquantized BF16 lm_head."""
++        if os.environ.get("VLLM_ML5_LM_HEAD_BF12", "0") != "1":
++            return None
++        if hidden_states.dtype != torch.bfloat16 or not hidden_states.is_cuda:
++            return None
++        if out_dtype not in (torch.bfloat16, torch.float32):
++            return None
++        if not isinstance(
++            lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
++        ):
++            return None
++        weight = getattr(lm_head, "weight", None)
++        if not isinstance(weight, torch.Tensor) or weight.dtype != torch.bfloat16:
++            return None
++        flat = hidden_states.reshape(-1, hidden_states.shape[-1])
++        m = int(flat.shape[0])
++        if m == 0 or m > 128:
++            return None
++        n, k = int(weight.shape[0]), int(weight.shape[1])
++        if n % 16 != 0 or k % 128 != 0:
++            return None
++        bf12_w = getattr(lm_head, "_bf12_csr_weight", None)
++        if bf12_w is None:
++            if torch.cuda.is_current_stream_capturing():
++                return None
++            from b12x.gemm import bf12_csr_gemv as bf12
++
++            if not bf12.is_supported(weight.device):
++                return None
++            bf12_w = bf12.pack_bf12_csr_weight(weight.contiguous())
++            lm_head._bf12_csr_weight = bf12_w
++            lm_head._bf12_compiled_dtypes = set()
++            logger.info_once(
++                "Packed lm_head (%d x %d) to bit-exact BF12+CSR (outliers=%d).",
++                n,
++                k,
++                int(bf12_w.csr_col_val.numel()),
++            )
++        from b12x.gemm import bf12_csr_gemv as bf12
++
++        compiled_dtypes = getattr(lm_head, "_bf12_compiled_dtypes", None)
++        if compiled_dtypes is not None and out_dtype not in compiled_dtypes:
++            if torch.cuda.is_current_stream_capturing():
++                return None
++            for m_cap in range(8, 129, 8):
++                bf12.compile_bf12_csr_gemv(
++                    n,
++                    k,
++                    m_cap,
++                    out_dtype,
++                    exp_lut=bf12_w.exp_lut,
++                    device=weight.device,
++                )
++            compiled_dtypes.add(out_dtype)
++
++        logits = bf12.bf12_csr_gemv(
++            flat.contiguous(),
++            bf12_w,
++            output_dtype=out_dtype,
++            specialize_lut=True,
++        )
++        if embedding_bias is not None:
++            logits = logits + embedding_bias.to(out_dtype)
++        return logits.reshape(*hidden_states.shape[:-1], -1)
++
+     def _apply_head(
+         self,
+         lm_head: VocabParallelEmbedding,
+@@ -144,6 +217,14 @@
+         embedding_bias: torch.Tensor | None,
+     ) -> torch.Tensor:
+         """Project hidden states through the lm_head, honoring head_dtype."""
++        out_dtype = (
++            hidden_states.dtype if self.head_dtype is None else self.head_dtype
++        )
++        bf12_logits = self._try_bf12_head(
++            lm_head, hidden_states, embedding_bias, out_dtype
++        )
++        if bf12_logits is not None:
++            return bf12_logits
+         if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
+             return lm_head.quant_method.apply(
+                 lm_head, hidden_states, bias=embedding_bias

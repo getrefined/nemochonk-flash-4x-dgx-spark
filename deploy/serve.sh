@@ -21,10 +21,11 @@ case "${1:-start}" in
   start) ;;
   *) echo "usage: serve.sh [start|stop|status]"; exit 2 ;;
 esac
-MAX_MODEL_LEN=${MAX_MODEL_LEN:-131072}; KV_GIB=${KV_GIB:-8}; MAX_SEQS=${MAX_SEQS:-4}; MTP=${MTP:-0}
+MAX_MODEL_LEN=${MAX_MODEL_LEN:-131072}; KV_GIB=${KV_GIB:-8}; MAX_SEQS=${MAX_SEQS:-4}; MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-8192}; MOE_BACKEND=${MOE_BACKEND:-humming}; MTP=${MTP:-0}
 [ "$PROFILE" != graph ] || write_graphs
 HEAD=""; [ -z "${MTP_HEAD:-}" ] || HEAD=",\"draft_lm_head_quantization\":\"$MTP_HEAD\""
-SPEC=""; [ "$MTP" = 0 ] || SPEC="--speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP$HEAD}'"
+SPEC_X=""; [ -z "${SPEC_EXTRA:-}" ] || SPEC_X=",$SPEC_EXTRA"
+SPEC=""; [ "$MTP" = 0 ] || SPEC="--speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP$HEAD$SPEC_X}'"
 for r in 3 2 1 0; do
   API="--headless"; ENVF=""
   [ "$r" != 0 ] || { API="--host ${NODE_CONTROL_IP[0]} --port $API_PORT"; ENVF="--env-file $STATE_DIR/api.env"; }
@@ -60,9 +61,9 @@ G
       $IMAGE /model --served-model-name mistral-5-flash \
       --tensor-parallel-size $N --nnodes $N --node-rank $r --master-addr ${NODE_CONTROL_IP[0]} --master-port $MASTER_PORT \
       --distributed-executor-backend mp --max-model-len $MAX_MODEL_LEN --kv-cache-memory-bytes $((KV_GIB * 1024 ** 3)) \
-      --gpu-memory-utilization 0.80 --max-num-seqs $MAX_SEQS --max-num-batched-tokens 8192 \
+      --gpu-memory-utilization 0.80 --max-num-seqs $MAX_SEQS --max-num-batched-tokens $MAX_BATCHED_TOKENS \
       --tokenizer-mode mistral --config-format mistral --load-format mistral \
-      --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice --moe-backend humming \
+      --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice --moe-backend $MOE_BACKEND \
       $SPEC ${EXTRA_ARGS:-} $API >/dev/null && echo 'rank $r started'" || { echo "rank $r failed to start"; exit 1; }
 done
 echo "follow: ssh ${NODE_SSH[0]} docker logs -f $NAME    ready: curl http://${NODE_CONTROL_IP[0]}:$API_PORT/health"

@@ -1,0 +1,46 @@
+--- a/vllm/distributed/device_communicators/b12x_roce_all_reduce.py
++++ b/vllm/distributed/device_communicators/b12x_roce_all_reduce.py
+@@ -30,6 +30,7 @@
+ 
+ ENABLED = os.environ.get("VLLM_ALLREDUCE_B12X_ROCE", "0") == "1"
+ _MAX_BYTES = int(os.environ.get("VLLM_ALLREDUCE_B12X_ROCE_MAX_BYTES", str(1 << 20)))
++_PIPE_BYTES = int(os.environ.get("VLLM_ALLREDUCE_B12X_ROCE_PIPE_BYTES", "0"))
+ _RING = os.environ.get("VLLM_ALLREDUCE_B12X_ROCE_RING", "0") == "1"
+ _DTYPES = (torch.bfloat16, torch.float32)
+ 
+@@ -48,9 +49,21 @@
+         # peers used this would hang the lane.
+         assert roce.is_supported(), "b12x RoCE needs an SM121 GPU and an RDMA device"
+         device = torch.device(device)
+-        runtime = roce.AllReduce.from_exchange_group(
+-            exchange_group=cpu_group, device=device, max_size=_MAX_BYTES, ring=_RING
+-        )
++        if _PIPE_BYTES > 0:
++            runtime = roce.AllReduce(
++                exchange_group=cpu_group,
++                device=device,
++                max_size=_MAX_BYTES,
++                pipe_bytes=_PIPE_BYTES,
++                ring=_RING,
++            )
++        else:
++            runtime = roce.AllReduce.from_exchange_group(
++                exchange_group=cpu_group,
++                device=device,
++                max_size=_MAX_BYTES,
++                ring=_RING,
++            )
+         query = roce.query_from_runtime(
+             runtime,
+             surface="AllReduce.all_reduce",
+@@ -72,8 +85,9 @@
+         self.plan = plan
+         self.runtime = runtime
+         logger.info(
+-            "TP all-reduces up to %d bytes run on b12x RoCE (%s): rank %d of %d, %d rails.",
++            "TP all-reduces up to %d bytes (pipe=%d) run on b12x RoCE (%s): rank %d of %d, %d rails.",
+             _MAX_BYTES,
++            _PIPE_BYTES,
+             "neighbour ring" if _RING else "every peer",
+             runtime.rank,
+             runtime.world_size,

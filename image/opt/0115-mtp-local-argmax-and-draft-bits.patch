@@ -1,0 +1,104 @@
+--- a/vllm/model_executor/layers/quantization/online/nvfp4.py
++++ b/vllm/model_executor/layers/quantization/online/nvfp4.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
++
+ import torch
+ from torch.nn import Module
+ 
+@@ -143,6 +145,62 @@
+             return
+ 
+         weight = self.get_weight_for_quantization(layer)
++        draft_bits = os.environ.get("VLLM_ML5_MTP_DRAFT_LMHEAD_BITS", "0")
++        if (
++            draft_bits in ("2", "3")
++            and layer.__class__.__name__ == "ParallelLMHead"
++        ):
++            import humming
++            from humming.layer import HummingLayerMethod
++            from humming.schema import HummingInputSchema, HummingWeightSchema
++
++            bits = int(draft_bits)
++            gs = 64 if bits == 2 else 128
++            w_dtype = getattr(humming.dtypes, f"uint{bits}")
++            w_bf16 = weight.to(torch.bfloat16).contiguous()
++            q, sc, zp = humming.ops.quant_weight(
++                w_bf16, "bfloat16", str(w_dtype), gs, True, False, True, False, True
++            )
++            qp = humming.ops.pack_weight(q, bits)
++            zp_p = humming.ops.pack_weight(
++                zp.transpose(-2, -1).contiguous(), bits
++            ).transpose(-2, -1).contiguous()
++            draft_mod = Module()
++            draft_mod.register_parameter(
++                "weight", torch.nn.Parameter(qp, requires_grad=False)
++            )
++            draft_mod.register_parameter(
++                "weight_scale",
++                torch.nn.Parameter(sc.to(torch.bfloat16), requires_grad=False),
++            )
++            draft_mod.register_parameter(
++                "zero_point", torch.nn.Parameter(zp_p, requires_grad=False)
++            )
++            w_schema = HummingWeightSchema(
++                b_dtype=w_dtype,
++                bs_dtype=humming.dtypes.bfloat16,
++                weight_scale_group_size=gs,
++                weight_scale_type="group",
++                has_zero_point=True,
++                is_fp_zero_point=False,
++            )
++            in_schema = HummingInputSchema(
++                a_dtype=humming.dtypes.bfloat16, input_quant_mode="none"
++            )
++            HummingLayerMethod.prepare_layer_meta(
++                draft_mod,
++                shape_n=int(w_bf16.shape[0]),
++                shape_k=int(w_bf16.shape[1]),
++                weight_schema=w_schema,
++                input_schema=in_schema,
++                torch_dtype=torch.bfloat16,
++            )
++            HummingLayerMethod.transform_humming_layer(draft_mod, allow_inplace=True)
++            draft_mod.locks = torch.zeros(
++                (4096,), dtype=torch.int32, device=w_bf16.device
++            )
++            layer._mtp_draft_lmhead = draft_mod
++
+         amax = amax_for_tp_weight_quant(
+             weight_amax(weight).float().reshape(1), _is_tp_sharded(layer)
+         )
+@@ -163,6 +221,17 @@
+         x: torch.Tensor,
+         bias: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        draft_mod = getattr(layer, "_mtp_draft_lmhead", None)
++        if draft_mod is not None:
++            flat = x.reshape(-1, x.shape[-1]).contiguous()
++            max_m = int(os.environ.get("VLLM_ML5_MTP_DRAFT_LMHEAD_MAX_M", "0"))
++            if max_m <= 0 or flat.shape[0] <= max_m:
++                from humming.layer import HummingLayerMethod
++
++                out = HummingLayerMethod.forward_layer(draft_mod, flat)
++                if bias is not None:
++                    out = out + bias
++                return out.view(*x.shape[:-1], -1)
+         return self.kernel.apply_weights(layer, x, bias)
+ 
+ 
+--- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+@@ -390,6 +390,9 @@
+     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
++    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
++
+     def is_checkpoint_tensor_used(self, name: str) -> bool:
+         return name.startswith("mtp_")
+ 

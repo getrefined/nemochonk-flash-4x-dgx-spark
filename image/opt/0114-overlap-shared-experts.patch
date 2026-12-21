@@ -1,0 +1,152 @@
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -27,7 +27,84 @@
+ from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
+ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
+ from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
++from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
++from vllm.utils.torch_utils import direct_register_custom_op
++
++_SHARED_EXPERT_STREAMS: dict[int, torch.cuda.Stream] = {}
++_OVERLAP_SHARED_REG: dict[
++    int, tuple[nn.Module, torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]
++] = {}
++_OVERLAP_SHARED_OUT: dict[int, torch.Tensor] = {}
++
++
++def _get_shared_expert_stream(device: int) -> torch.cuda.Stream:
++    stream = _SHARED_EXPERT_STREAMS.get(device)
++    if stream is None:
++        stream = torch.cuda.Stream(device=device)
++        _SHARED_EXPERT_STREAMS[device] = stream
++    return stream
++
++
++def _ml5_shared_experts_fork(
++    ffn_input: torch.Tensor,
++    dep: torch.Tensor,
++    layer_id: int,
++) -> torch.Tensor:
++    shared_experts, side_s, fork_ev, done_ev = _OVERLAP_SHARED_REG[layer_id]
++    main_s = torch.cuda.current_stream(ffn_input.device)
++    main_s.record_event(fork_ev)
++    side_s.wait_event(fork_ev)
++    with torch.cuda.stream(side_s):
++        out = shared_experts(ffn_input)
++    side_s.record_event(done_ev)
++    _OVERLAP_SHARED_OUT[layer_id] = out
++    return dep.new_empty(0)
++
++
++def _ml5_shared_experts_fork_fake(
++    ffn_input: torch.Tensor,
++    dep: torch.Tensor,
++    layer_id: int,
++) -> torch.Tensor:
++    del ffn_input, layer_id
++    return dep.new_empty(0)
++
++
++def _ml5_shared_experts_join(
++    token: torch.Tensor,
++    ffn_input: torch.Tensor,
++    after: torch.Tensor,
++    layer_id: int,
++    out_dim: int,
++) -> torch.Tensor:
++    del token, after, out_dim
++    _, _, _, done_ev = _OVERLAP_SHARED_REG[layer_id]
++    torch.cuda.current_stream(ffn_input.device).wait_event(done_ev)
++    return _OVERLAP_SHARED_OUT.pop(layer_id)
++
++
++def _ml5_shared_experts_join_fake(
++    token: torch.Tensor,
++    ffn_input: torch.Tensor,
++    after: torch.Tensor,
++    layer_id: int,
++    out_dim: int,
++) -> torch.Tensor:
++    del token, after, layer_id
++    return ffn_input.new_empty((ffn_input.shape[0], out_dim))
++
++
++direct_register_custom_op(
++    op_name="ml5_shared_experts_fork",
++    op_func=_ml5_shared_experts_fork,
++    fake_impl=_ml5_shared_experts_fork_fake,
++)
++direct_register_custom_op(
++    op_name="ml5_shared_experts_join",
++    op_func=_ml5_shared_experts_join,
++    fake_impl=_ml5_shared_experts_join_fake,
++)
+ 
+ RouterBiasSpace = Literal["logit", "score"]
+ 
+@@ -253,6 +330,12 @@
+         # caller does it when it fuses the all-reduce with the residual write).
+         self.up_sharded = _LATENT_UP_SHARD
+         self.reduce_combined = reduce_results
++        self.hidden_size = hidden_size
++        self._overlap_shared_experts = (
++            os.environ.get("VLLM_ML5_OVERLAP_SHARED_EXPERTS", "0") == "1"
++            and self.up_sharded
++            and current_platform.is_cuda()
++        )
+         self.routed_expert_up_proj: ReplicatedLinear | RowParallelLinear
+         if self.up_sharded:
+             self.routed_expert_up_proj = RowParallelLinear(
+@@ -307,7 +390,7 @@
+             ckpt_names=("w1", "w2", None),
+             routed_scale_mode=RoutedScaleMode.ROUTER,
+             router_logits_dtype=torch.float32,
+-            reduce_results=True,
++            reduce_results=not self._overlap_shared_experts,
+         )
+         self.shared_experts = ClampedReLU2FeedForward(
+             hidden_size=hidden_size,
+@@ -317,6 +400,14 @@
+             prefix=f"{prefix}.shared_experts",
+             reduce_results=reduce_results and not self.up_sharded,
+         )
++        if self._overlap_shared_experts:
++            dev_idx = torch.cuda.current_device()
++            _OVERLAP_SHARED_REG[id(self)] = (
++                self.shared_experts,
++                _get_shared_expert_stream(dev_idx),
++                torch.cuda.Event(enable_timing=False),
++                torch.cuda.Event(enable_timing=False),
++            )
+ 
+     def forward(
+         self,
+@@ -337,6 +428,27 @@
+             router_logits, _ = self.gate(router_input)
+             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+         routed_output = self.experts(routed_input, router_logits)
++        if (
++            self._overlap_shared_experts
++            and scatter is None
++            and gather_routed is None
++            and isinstance(ffn_input, torch.Tensor)
++        ):
++            tok = torch.ops.vllm.ml5_shared_experts_fork(
++                ffn_input, routed_output, id(self)
++            )
++            routed_output = tensor_model_parallel_all_reduce(routed_output)
++            routed_output = self.routed_expert_norm(routed_output)
++            routed_output, _ = self.routed_expert_up_proj(routed_output)
++            shared_output = torch.ops.vllm.ml5_shared_experts_join(
++                tok, ffn_input, routed_output, id(self), self.hidden_size
++            )
++            combined = shared_output + routed_output
++            if self.reduce_combined:
++                combined = tensor_model_parallel_all_reduce(combined)
++            return None, combined
++        if self._overlap_shared_experts:
++            routed_output = tensor_model_parallel_all_reduce(routed_output)
+         if scatter is not None:
+             routed_output = scatter(routed_output)
+         routed_output = self.routed_expert_norm(routed_output)

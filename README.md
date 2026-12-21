@@ -3,25 +3,27 @@
 Mistral 5 Flash (`mistralai/NemoChonk-Flash-422B-A24B-Preview`, 422B total / 24B active) on four
 NVIDIA DGX Sparks.
 
-**Status (2026-12-20): it runs, with the full 1M-token context, on four Sparks cabled in a
+**Status (2026-12-21): it runs, with the full 1M-token context, on four Sparks cabled in a
 ring with no switch.**
 
 | Setting | 1 user | 4 users | 16 users | Prefill at 120K | Perplexity change |
 |---|---|---|---|---|---|
 | Mistral's weights as shipped, 3 draft tokens (before the host update below) | 25.0 | 73.6 | 181 | | reference |
 | Full precision, tuned (2 draft tokens, quantised draft head, ring RDMA all-reduce, fused linear-attention decode) | 35.3 | 98.0 | 216 | 2,132 | not lossy |
-| Trunk, linear attention and latent projections in MXFP8, up-projection split across the Sparks | 51.5 | 119 | 242 | 2,319 | +0.46% / +0.27% |
+| Trunk, linear attention and latent projections in MXFP8, up-projection split across the Sparks (`ring-s7`) | 51.5 | 119 | 242 | 2,319 | +0.46% / +0.27% |
+| + `b12x 84fa0d61` W4A8 MoE & CuTe-DSL GDP prefill, lossless BF12 `lm_head`, shared-expert overlap, 16K chunks, `block`/`probabilistic` MTP-2 (`ring-s8`) | 53.6 | 122 | 248 | 2,753 | +0.49% / +0.25% |
 
 Tokens a second in total; prefill in tokens a second. The perplexity change is against the
 full-precision reference, on the prefill path and on the decode path, each with a 95%
-interval inside +1%. Tool calling (127 of 130 cases against 128) and coding (120 of 120
+interval inside +1%. Tool calling (128 of 130 cases against 128 on `ring-s8`) and coding (119–120 of 120
 tasks, run in a sandbox) show no significant change. Retrieval of five facts is 5 of 5 from 8K to 1M tokens. Start to ready takes about
-230 s. The last two rows were measured with kernel 7.0.0-1027 and driver 580.196.07; that
+230–240 s. The last three rows were measured with kernel 7.0.0-1027 and driver 580.196.07; that
 host update added 4 to 6% by itself.
 
 Every lossy step is scored by the accuracy gate in `tools/gate` before it is kept. Settings
 that failed it, or gained nothing, are written up too: 4-bit dense layers, 8-bit expert
 activations, a shared output head and a third draft token. See
+[ring-s8 optimizations](docs/research/2026-12-21-ring-s8-optimizations.md),
 [sharding and 4-bit](docs/research/2026-12-20-sharding-and-4bit.md),
 [the first gated queue](docs/research/2026-12-19-first-gated-queue.md),
 [speed patches](docs/research/2026-12-19-speed-patches.md),
