@@ -1,0 +1,163 @@
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1,7 +1,10 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
++import os
+ import time
++
++import numpy as np
+ from collections import defaultdict, deque
+ from collections.abc import Iterable, Sequence
+ from dataclasses import replace
+@@ -101,6 +104,39 @@
+ 
+ logger = init_logger(__name__)
+ 
++# VLLM_ML5_COPY_DRAFTS=24: when one request runs alone and its last VLLM_ML5_COPY_MATCH tokens have appeared before in the
++# conversation, the next step gets that many drafts, which the worker copies from there. Set
++# num_speculative_tokens_per_batch_size to [[1, 1, 24], [2, <max>, 2]] so that both step sizes have graphs.
++_COPY_DRAFTS = int(os.environ.get("VLLM_ML5_COPY_DRAFTS", "0"))
++_COPY_MATCH = int(os.environ.get("VLLM_ML5_COPY_MATCH", "16"))
++
++
++class _RepeatFinder:
++    """Has the end of a request's text appeared in it before? Hashes of every run of `match` tokens, added as it grows."""
++
++    def __init__(self, match: int):
++        self.match = match
++        self.seen: set[int] = set()
++        self.done = 0  # runs that end before this position are in `seen`
++        self.weights = np.array(
++            [pow(0x9E3779B97F4A7C15, i + 1, 1 << 64) for i in range(match)], dtype=np.uint64
++        )
++
++    def repeats(self, tokens) -> bool:
++        n, m = len(tokens), self.match
++        if n < m + 1:
++            return False
++        start = max(self.done, m)
++        if start <= n:
++            text = np.asarray(tokens[start - m : n], dtype=np.uint64)
++            runs = np.zeros(len(text) - m + 1, dtype=np.uint64)
++            for i in range(m):
++                runs += (text[i : len(text) - m + 1 + i] + np.uint64(1)) * self.weights[i]
++            *before, self.last = runs.tolist()
++            self.seen.update(before)
++            self.done = n
++        return self.last in self.seen
++
+ 
+ class Scheduler(SchedulerInterface):
+     _encoder_cache_epoch: int = 0
+@@ -1968,6 +2004,8 @@
+             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
+                 len(num_scheduled_tokens)
+             ]
++            if _COPY_DRAFTS and num_spec_tokens_to_schedule == _COPY_DRAFTS:
++                num_spec_tokens_to_schedule = self._copy_or_draft(next(iter(num_scheduled_tokens)))
+ 
+         scheduler_output = SchedulerOutput(
+             scheduled_new_reqs=new_reqs_data,
+@@ -2111,6 +2149,16 @@
+         self.waiting.prepend_request(request)
+         self.reset_preempted_req_ids.add(request.request_id)
+ 
++    def _copy_or_draft(self, req_id: str) -> int:
++        """Drafts for a request that runs alone: a long copy when its text is repeating, else the drafter's usual number."""
++        few = int(self.vllm_config.speculative_config.num_speculative_tokens_per_batch_size[-1][2])
++        request = self.requests[req_id]
++        if len(self.running) != 1 or self.waiting or request.use_structured_output:
++            return few
++        if getattr(self, "_copy_finder", (None,))[0] != req_id:
++            self._copy_finder = (req_id, _RepeatFinder(_COPY_MATCH))
++        return _COPY_DRAFTS if self._copy_finder[1].repeats(request._all_token_ids) else few
++
+     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+         # Advance the number of computed tokens for the request AFTER
+         # the request is scheduled.
+--- a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
+@@ -1,6 +1,10 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import copy
++import os
++
++import torch
+ import torch.nn as nn
+ 
+ from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
+@@ -11,6 +15,42 @@
+ 
+ class MTPSpeculator(TargetDependentARSpeculator):
+     share_mtp_topk_indices: bool = False
++    # Steps with this many drafts copy them from earlier in the conversation (see the scheduler's _copy_or_draft).
++    copy_drafts = int(os.environ.get("VLLM_ML5_COPY_DRAFTS", "0"))
++    _copier = None
++
++    def bind_copier(self, req_states) -> None:
++        from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
++
++        config = copy.copy(self.vllm_config)
++        spec = config.speculative_config = copy.copy(config.speculative_config)
++        spec.suffix_decoding_max_cached_requests = 0  # only this conversation, never another request's text
++        spec.enable_adaptive_verification = False
++        self._copier = SuffixSpeculator(config, self.device, req_states)
++        self.few = int(self.speculative_config.num_speculative_tokens_per_batch_size[-1][2])
++
++    @torch.inference_mode()
++    def propose(self, input_batch, *args, num_speculative_tokens=None, **kwargs):
++        copying = self._copier is not None and num_speculative_tokens == self.copy_drafts
++        if not copying or kwargs.get("dummy_run"):
++            if copying:
++                num_speculative_tokens = self.few
++            return super().propose(input_batch, *args, num_speculative_tokens=num_speculative_tokens, **kwargs)
++        # The drafter still reads this step's tokens, so that its own cache has no gaps.
++        super().propose(input_batch, *args, num_speculative_tokens=self.few, **kwargs)
++        drafts = self._copier.propose(input_batch, *args, num_speculative_tokens=num_speculative_tokens, **kwargs).clone()
++        cache = self.draft_logits
++        if cache is not None:  # sampling: a copied token was proposed with probability 1
++            for row, slot in enumerate(input_batch.idx_mapping_np.tolist()):
++                values = cache.values[slot] if cache.row_mapping is None else None
++                if cache.row_mapping is not None:
++                    num_shards, shard = cache._num_shards, cache._shard_idx
++                    if row % num_shards != shard:
++                        continue
++                    values = cache.values[row // num_shards]
++                values.fill_(-1e4)
++                values.scatter_(1, drafts[row, : values.shape[0], None], 0.0)
++        return drafts
+ 
+     def load_draft_model(
+         self,
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -17,6 +17,7 @@
+ """
+ 
+ import functools
++import os
+ import gc
+ import time
+ from collections.abc import Generator, Iterable
+@@ -314,6 +315,8 @@
+             self.speculative_config is not None
+             and self.speculative_config.speculator_config.prefer_dense_token_history
+         )
++        if int(os.environ.get("VLLM_ML5_COPY_DRAFTS", "0")):
++            use_dense_all_token_ids = True  # the copy matcher reads whole conversations on the GPU
+ 
+         # General request states.
+         self.req_states = RequestState(
+@@ -335,6 +338,8 @@
+                 self.speculator = init_speculator(
+                     self.vllm_config, self.device, self.req_states
+                 )
++                if getattr(self.speculator, "copy_drafts", 0):
++                    self.speculator.bind_copier(self.req_states)
+ 
+             self.use_aux_hidden_state_outputs = (
+                 self.speculative_config.uses_aux_hidden_states

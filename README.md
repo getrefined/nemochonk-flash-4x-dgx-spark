@@ -22,21 +22,23 @@ The build line is in [image/opt](image/opt/README.md). The speeds and accuracy b
 | `s8`: + `b12x 84fa0d61` W4A8 MoE & CuTe-DSL GDP prefill, lossless BF12 `lm_head`, shared-expert overlap, 16K chunks, `block`/`probabilistic` MTP-2 | capped | 53.6 | 122 | 248 | 2,753 | +0.49% / +0.25% |
 | `s8` through a switch | uncapped | 54 to 56 | 116 to 129 | 237 to 247 | 2,826 | same weights / +0.26% |
 | `s10`: + 6-bit copies of the dense layers for decoding, two-stage `lm_head`, through a switch | uncapped | 66 | 130 to 139 | 249 to 255 | 2,827 | +0.48% / +0.25% |
-| **`s12`: + zero-skipping experts, prompts read in one pass, one read for each expert (the default)** | uncapped | **75** | **152 to 162** | **276 to 288** | **2,696** | **+0.53% / +0.26%** |
-| `s12` with [GPTQ codes](#the-integer-codes), not published yet | uncapped | 80 to 84 | 157 to 165 | 279 to 299 | 2,677 to 2,707 | +0.50% / +0.32% |
+| `s12`: + zero-skipping experts, prompts read in one pass, one read for each expert | uncapped | 75 | 152 to 162 | 276 to 288 | 2,696 | +0.53% / +0.26% |
+| **`s13`: + drafts copied from the conversation (the default)** | uncapped | **73 to 75, [file edits up to 285](#copied-drafts)** | **156 to 168** | **273 to 282** | **2,685** | **+0.48% / +0.29%** |
+| `s13` with [GPTQ codes](#the-integer-codes), not published yet | uncapped | 82, file edits up to 303 | 160 to 167 | 277 to 286 | 2,683 | +0.53% / +0.35% |
 
-All at temperature 0, except that the `s12` ranges cover temperatures 0 and 1. "Capped" is a 2,200 MHz limit on the GPU clock that these Sparks ran with
+All at temperature 0, except that the `s12` and `s13` ranges cover temperatures 0 and 1. "Capped" is a 2,200 MHz limit on the GPU clock that these Sparks ran with
 for cooling; uncapped they hold 2,400 to 2,500 MHz under load. The cap came off and the switch
 went in between the two `s8` rows, so their difference is not the clock alone. Ranges are over
-repeated runs; the 120K figures are single runs. `s10` and later have not been measured on a ring.
+repeated runs; the 120K figures are single runs, for `s13` from the retrieval test. The accuracy figures for `s13` with the codes come from a test version that
+copied after 12 matching tokens instead of 16; the final image scored +0.35% on the decode path. `s10` and later have not been measured on a ring.
 
-`s12` reads long prompts 4 to 6% slower than `s10` and is faster with 1, 4 and 16 users.
+`s12` and `s13` read long prompts 4 to 6% slower than `s10` and are faster with 1, 4 and 16 users.
 
 Tokens a second in total; prefill in tokens a second. The perplexity change is against the
 full-precision reference, on the prefill path and on the decode path, each with a 95%
 interval inside +1%. Tool calling (128 of 130 cases against 128 on `s8`) and coding (119 to 120 of 120
-tasks, run in a sandbox) show no significant change. Retrieval of five facts is 5 of 5 from 8K to 1M tokens (`s12`: at 30K and 120K). Start to ready takes about
-230–240 s (260–285 s from `s10` on). Every row but the first was measured with kernel 7.0.0-1027 and driver 580.196.07; that
+tasks, run in a sandbox) show no significant change. Retrieval of five facts is 5 of 5 from 8K to 1M tokens (`s12` and `s13`: at 30K and 120K). Start to ready takes about
+230–240 s (260–300 s from `s10` on). Every row but the first was measured with kernel 7.0.0-1027 and driver 580.196.07; that
 host update added 4 to 6% by itself.
 
 **Correction, 2026-12-27:** for a few hours the `s11` rows here gave prefill-path figures (+0.34 to +0.37%) that were
@@ -86,6 +88,7 @@ Total output tokens per second at temperature 0. Each gain is for one user, agai
 | Zero-skipping in the experts' second matrix | 82 to 83 | about +15% | 151 to 157 | 223 to 231 | 2,658 | not run / +0.36% |
 | Prompts read in one pass, FP32 sums (`s11`) | 79 to 84 | 0% | 146 to 160 | 225 to 228 | 2,646 to 2,719 | not run / +0.33% |
 | One read for each expert that several rows share (`s12` with the codes) | 80 to 84 | about +1% | 157 to 165 | 279 to 299 | 2,677 to 2,707 | +0.50% / +0.32% |
+| Drafts copied from the conversation (`s13` with the codes) | 82; file edits 120 to 303 | 0%; file edits up to 2.8 times | 160 to 167 | 277 to 286 | 2,683 | +0.53% / +0.35% |
 
 **From 25 to 75 tok/s for one user, 3 times as fast, and about 83 with the GPTQ codes.** Reading prompts in one pass is for follow-up turns: the first
 token after 1,500 new tokens comes in 0.95 s instead of 1.28 s. Perplexity changes are on the prefill path, then the decode path,
@@ -115,6 +118,24 @@ Details are in the [research notes](docs/research/).
 - [Engine survey](docs/research/2026-12-18-engine-survey.md): what the model is, what the
   reference engine does on a GB10, the routes considered and why.
 - [Design](docs/specs/2026-12-18-design.md): the staged plan.
+
+## Copied drafts
+
+When one request runs alone and its last 16 tokens have appeared earlier in the conversation, `s13` copies the next 24 tokens from
+there and checks them all in one step. Otherwise it drafts 2 tokens with the MTP head as before. Every copied token is
+verified like any other draft, and only the request's own conversation is searched.
+
+| One user, thinking off, with the GPTQ codes | `s12` | `s13` |
+|---|---|---|
+| One change in a 300-line file, whole file returned | 107 to 110 | 297 to 303 |
+| Rename in a 120-line file | 104 to 108 | 181 to 192 |
+| Add type hints to 150 lines | 96 to 101 | 120 to 148 |
+| Write a diff | 90 to 97 | 88 to 93 |
+| New code | 90 to 97 | 83 to 95 |
+
+Tokens a second; `s12` at temperature 0, `s13` at 0 and 1. With the default 6-bit copies the same edits run at 218 to 285, 182 to 184 and 90 to 137. New code and diffs can be a few percent slower, because some copies are wrong.
+Requests that force a format (JSON schema, grammar) and steps with several requests do not copy. `COPY_DRAFTS=0 deploy/serve-fast.sh start` switches
+it off. [How it was tested](docs/research/2026-12-27-copied-drafts.md).
 
 ## The integer codes
 
@@ -184,4 +205,4 @@ It stands on other people's work, listed in `NOTICE`: the four-Spark vLLM recipe
 `christopherowen/spark-ds41f`, the b12x kernels from `local-inference-lab/flashinfer`, and
 pull requests to vLLM and to Mistral's fork. What is ours: the ring and repeatability fixes
 (0101 to 0103), the latent-projection patches (0106, 0107), two fixes for 4-bit dense layers
-(0108, 0109), the two-stage head and the integer decode copies (0117, 0118), given codes, zero-skipping, in-pass state and shared expert reads (0119 to 0122), the tool call fix (0124), the accuracy gate and the measurements.
+(0108, 0109), the two-stage head and the integer decode copies (0117, 0118), given codes, zero-skipping, in-pass state and shared expert reads (0119 to 0122), copied drafts (0123), the tool call fix (0124), the accuracy gate and the measurements.

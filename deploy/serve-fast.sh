@@ -1,9 +1,9 @@
 #!/bin/bash
-# Start the gated spark-m5f:s12.1 production configuration across all four DGX Sparks
+# Start the gated spark-m5f:s14 production configuration across all four DGX Sparks
 # (b12x 84fa0d61, sharded 8-bit stack, bit-exact BF12+CSR target lm_head, b12x W4A8 MoE,
 # b12x SM121 CuTe-DSL GDP prefill, fused Triton GDP decode, shared-expert overlap,
 # two-stage lm_head, integer copies of the dense layers for small steps, zero-skipping and shared reads in the routed experts,
-# linear-attention state saved inside a prompt pass,
+# linear-attention state saved inside a prompt pass, long drafts copied from the conversation when one request runs alone,
 # 16K batched tokens, 16 GiB KV cache, MTP-2 block/probabilistic with hybrid 2-bit/NVFP4 draft head).
 #
 #   deploy/serve-fast.sh [start|stop|status]
@@ -18,7 +18,7 @@ case "${1:-start}" in
   *) echo "usage: serve-fast.sh [start|stop|status]"; exit 2 ;;
 esac
 
-export IMAGE=${IMAGE:-spark-m5f:s12.1}
+export IMAGE=${IMAGE:-spark-m5f:s14}
 export MAX_MODEL_LEN=${MAX_MODEL_LEN:-1048576}
 export KV_GIB=${KV_GIB:-16}
 export MAX_SEQS=${MAX_SEQS:-16}
@@ -27,6 +27,14 @@ export MOE_BACKEND=${MOE_BACKEND:-b12x}
 export MTP=${MTP:-2}
 export MTP_HEAD=${MTP_HEAD:-nvfp4}
 export SPEC_EXTRA=${SPEC_EXTRA:-'"rejection_sample_method":"block","draft_sample_method":"probabilistic"'}
+# 0123: a lone request whose last 16 tokens appeared earlier gets COPY_DRAFTS drafts copied from there, otherwise MTP drafts. 0 switches it off.
+# The longer drafts make KV blocks larger (896 tokens); prefix-match-unit keeps cache hits at 128.
+COPY_DRAFTS=${COPY_DRAFTS:-24}
+if [ "$COPY_DRAFTS" -gt 0 ]; then
+  SPEC_EXTRA+=",\"num_speculative_tokens_per_batch_size\":[[1,1,$COPY_DRAFTS],[2,$((MAX_SEQS > 1 ? MAX_SEQS : 2)),$MTP]]"
+  MTP=$COPY_DRAFTS
+  export EXTRA_ARGS="--prefix-match-unit 128 ${EXTRA_ARGS:-}"
+fi
 
 FAST_ENV="-e VLLM_HUMMING_BATCH_INVARIANT=1"
 FAST_ENV+=" -e VLLM_ALLREDUCE_B12X_ROCE=1 -e VLLM_ALLREDUCE_B12X_ROCE_RING=1"
@@ -36,11 +44,12 @@ FAST_ENV+=" -e VLLM_ML5_LM_HEAD_BF12=1 -e VLLM_ML5_OVERLAP_SHARED_EXPERTS=1"
 FAST_ENV+=" -e VLLM_ML5_MTP_DRAFT_LMHEAD_BITS=2 -e VLLM_ML5_MTP_DRAFT_LMHEAD_MAX_M=2"
 FAST_ENV+=" -e VLLM_ML5_SPARSE_MQA_WARMUP=1 -e VLLM_ML5_SKIP_PLAIN_CHAT_GRAMMAR=1"
 FAST_ENV+=" -e NCCL_PROTO=^LL128 -e NCCL_BUFFSIZE=2097152 -e OMP_NUM_THREADS=1 -e MALLOC_ARENA_MAX=2 -e CUDA_DEVICE_MAX_CONNECTIONS=32"
-# 0117 to 0122; ZERO_SKIP_ROWS=0 or SAVE_STATE_IN_PASS=0 switches 0120 or 0121 off, HEAD_SHORTLIST=0 or DECODE_BITS=0 switches one off (all off is the s8 configuration).
+# 0117 to 0123; ZERO_SKIP_ROWS=0 or SAVE_STATE_IN_PASS=0 switches 0120 or 0121 off, HEAD_SHORTLIST=0 or DECODE_BITS=0 switches one off (all off is the s8 configuration).
 FAST_ENV+=" -e VLLM_ML5_HEAD_SHORTLIST=${HEAD_SHORTLIST:-128}"
 FAST_ENV+=" -e VLLM_ML5_DENSE_DECODE_BITS=${DECODE_BITS:-6} -e VLLM_ML5_DENSE_DECODE_GROUP=${DECODE_GROUP:-$([ -n "${DECODE_CODES:-}" ] && echo 64 || echo 128)} -e VLLM_ML5_DENSE_DECODE_MAX_M=${DECODE_MAX_M:-48}"
 [ -z "${DECODE_CODES:-}" ] || FAST_ENV+=" -v $DECODE_CODES:/codes:ro -e VLLM_ML5_DENSE_DECODE_CODES=/codes"
 FAST_ENV+=" -e VLLM_ML5_ZERO_SKIP_ROWS=${ZERO_SKIP_ROWS:-48} -e VLLM_ML5_GDP_B12X_CHECKPOINT=${SAVE_STATE_IN_PASS:-1}"
+[ "$COPY_DRAFTS" -eq 0 ] || FAST_ENV+=" -e VLLM_ML5_COPY_DRAFTS=$COPY_DRAFTS -e VLLM_ML5_COPY_MATCH=${COPY_MATCH:-16}"
 export EXTRA_ENV="$FAST_ENV ${EXTRA_ENV:-}"
 
 "$HERE/serve.sh" start
