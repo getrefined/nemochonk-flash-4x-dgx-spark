@@ -6,32 +6,32 @@ NVIDIA DGX Sparks.
 **Status (2026-12-27): it runs, with the full 1M-token context, on four Sparks cabled in a
 ring with no switch, or through a switch.**
 
-| Setting | 1 user | 4 users | 16 users | Prefill at 120K | Perplexity change |
-|---|---|---|---|---|---|
-| Mistral's weights as shipped, 3 draft tokens (before the host update below) | 25.0 | 73.6 | 181 | | reference |
-| Full precision, tuned (2 draft tokens, quantised draft head, ring RDMA all-reduce, fused linear-attention decode) | 35.3 | 98.0 | 216 | 2,132 | not lossy |
-| Trunk, linear attention and latent projections in MXFP8, up-projection split across the Sparks (`ring-s7`) | 51.5 | 119 | 242 | 2,319 | +0.46% / +0.27% |
-| + `b12x 84fa0d61` W4A8 MoE & CuTe-DSL GDP prefill, lossless BF12 `lm_head`, shared-expert overlap, 16K chunks, `block`/`probabilistic` MTP-2 (`ring-s8`) | 53.6 | 122 | 248 | 2,753 | +0.49% / +0.25% |
+| Version | GPU clock | 1 user | 4 users | 16 users | Prefill at 120K | Perplexity change |
+|---|---|---|---|---|---|---|
+| Mistral's weights as shipped, 3 draft tokens (before the host update below) | capped | 25.0 | 73.6 | 181 | | reference |
+| Full precision, tuned (2 draft tokens, quantised draft head, ring RDMA all-reduce, fused linear-attention decode) | capped | 35.3 | 98.0 | 216 | 2,132 | not lossy |
+| `s7`: trunk, linear attention and latent projections in MXFP8, up-projection split across the Sparks | capped | 51.5 | 119 | 242 | 2,319 | +0.46% / +0.27% |
+| `s8`: + `b12x 84fa0d61` W4A8 MoE & CuTe-DSL GDP prefill, lossless BF12 `lm_head`, shared-expert overlap, 16K chunks, `block`/`probabilistic` MTP-2 | capped | 53.6 | 122 | 248 | 2,753 | +0.49% / +0.25% |
+| `s8` through a switch | uncapped | 54 to 56 | 116 to 129 | 237 to 247 | 2,826 | same weights / +0.26% |
+| **`s10`: + 6-bit copies of the dense layers for decoding, two-stage `lm_head`, through a switch (the default)** | uncapped | **66** | **133 to 139** | **249 to 255** | **2,827** | **+0.48% / +0.25%** |
 
-On four Sparks through a 200G switch (ranges over temperature 0 and 1):
-
-| Setting | 1 user | 4 users | 16 users | Perplexity change |
-|---|---|---|---|---|
-| `ring-s8` | 54 to 58 | 122 to 133 | 236 to 247 | +0.49% / +0.26% |
-| + 6-bit copies of the dense layers for decoding, two-stage `lm_head` (`ring-s10`, the default) | 64 to 66 | 133 to 144 | 243 to 252 | +0.48% / +0.25% |
+All at temperature 0. "Capped" is a 2,200 MHz limit on the GPU clock that these Sparks ran with
+for cooling; uncapped they hold 2,400 to 2,500 MHz under load. The cap came off and the switch
+went in between the two `s8` rows, so their difference is not the clock alone. Ranges are over
+repeated runs; the 120K figures are single runs. `s10` has not been measured on a ring.
 
 Tokens a second in total; prefill in tokens a second. The perplexity change is against the
 full-precision reference, on the prefill path and on the decode path, each with a 95%
-interval inside +1%. Tool calling (128 of 130 cases against 128 on `ring-s8`) and coding (119–120 of 120
+interval inside +1%. Tool calling (128 of 130 cases against 128 on `s8`) and coding (119–120 of 120
 tasks, run in a sandbox) show no significant change. Retrieval of five facts is 5 of 5 from 8K to 1M tokens. Start to ready takes about
-230–240 s (260–285 s on `ring-s10`). The last three rows of the first table were measured with kernel 7.0.0-1027 and driver 580.196.07; that
+230–240 s (260–285 s on `s10`). Every row but the first was measured with kernel 7.0.0-1027 and driver 580.196.07; that
 host update added 4 to 6% by itself.
 
 Every lossy step is scored by the accuracy gate in `tools/gate` before it is kept. Settings
 that failed it, or gained nothing, are written up too: 4-bit dense layers, 8-bit expert
 activations, a shared output head and a third draft token. See
 [6-bit decode copies](docs/research/2026-12-27-integer-decode-copies.md),
-[ring-s8 optimizations](docs/research/2026-12-21-ring-s8-optimizations.md),
+[s8 optimizations](docs/research/2026-12-21-s8-optimizations.md),
 [sharding and 4-bit](docs/research/2026-12-20-sharding-and-4bit.md),
 [the first gated queue](docs/research/2026-12-19-first-gated-queue.md),
 [speed patches](docs/research/2026-12-19-speed-patches.md),
@@ -48,6 +48,28 @@ that gap and to run the model tensor-parallel across four Sparks cabled in a rin
 - [Engine survey](docs/research/2026-12-18-engine-survey.md): what the model is, what the
   reference engine does on a GB10, the routes considered and why.
 - [Design](docs/specs/2026-12-18-design.md): the staged plan.
+
+## Using a switch
+
+The scripts start in ring mode, for four Sparks cabled to each other with no switch: each Spark
+talks to its two neighbours only. With a switch every Spark reaches every other, so use the direct
+mode. Give the devices and the address index of your own switch ports:
+
+```bash
+export EXTRA_ENV="-e VLLM_ALLREDUCE_B12X_ROCE_RING=0 -e NCCL_IB_SUBNET_AWARE_ROUTING=0 \
+  -e NCCL_IB_HCA==rocep1s0f1,roceP2p1s0f1 -e B12X_ROCE_HCA=rocep1s0f1,roceP2p1s0f1 \
+  -e NCCL_IB_GID_INDEX=3 -e B12X_ROCE_GID_INDEX=3"
+deploy/serve-fast.sh start
+```
+
+- The devices are the two RoCE devices of the port that goes to the switch (`ibv_devices`).
+- The index is that port's RoCE v2 entry for its IPv4 address (`show_gids`). It must be the same
+  on all four Sparks.
+- If the switch gives RDMA traffic its own lossless class, also set `NCCL_IB_TC` and
+  `B12X_ROCE_TRAFFIC_CLASS` to the value it expects.
+
+Image tags were called `ring-s7`, `ring-s8` and so on before 2026-12-27. They are now `s7`, `s8`
+and `s10`, and the base image is `spark-m5f:base`: every one of them runs on a ring or a switch.
 
 ## Layout
 

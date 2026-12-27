@@ -38,6 +38,6 @@ Face (revision `179060d3`, Apache-2.0), which keeps the numbering.
 | 0117 | Ours: two-stage `lm_head` for steps of up to 8 rows. An INT4 copy scores the vocabulary, then the best 128 entries of each row on each rank are scored again with the exact BF16 weights. Needs 0111 switched on. `VLLM_ML5_HEAD_SHORTLIST_CHECK=1` also runs the exact head and logs the differences | `VLLM_ML5_HEAD_SHORTLIST=128` | the top word did not change on 7,163 rows on each of the four ranks; scores outside the shortlist are INT4. Measured: 1.1 ms less a step for one user |
 | 0118 | Ours: every MXFP8 dense layer also keeps an integer copy, made from the BF16 original while loading (asymmetric, one scale and zero point per group), which steps of up to `MAX_M` rows use. Prefill keeps the MXFP8 weights. 5 bits with `GROUP=64` also passes the gate | `VLLM_ML5_DENSE_DECODE_BITS=6`, `VLLM_ML5_DENSE_DECODE_GROUP=128`, `VLLM_ML5_DENSE_DECODE_MAX_M=48` | yes, in decode only; no measurable loss at 6 bits. About 4 ms less a step for one user, about 2.4 GiB more memory a Spark |
 
-Build `ring-s8` with the vendored `b12x` at `84fa0d61`: `B12X=84fa0d61 deploy/build-opt.sh "0102 0004 0005 0006 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204 0106 0107 0108 0109 0110 0111 0112 0113 0114 0115 0116" spark-m5f:ring-s8`.
+Build `s8` with the vendored `b12x` at `84fa0d61`: `B12X=84fa0d61 deploy/build-opt.sh "0102 0004 0005 0006 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204 0106 0107 0108 0109 0110 0111 0112 0113 0114 0115 0116" spark-m5f:s8`.
 
-Build `ring-s10` (the default of `deploy/serve-fast.sh`) with the same list plus `0117 0118`, tagged `spark-m5f:ring-s10`.
+Build `s10` (the default of `deploy/serve-fast.sh`) with the same list plus `0117 0118`, tagged `spark-m5f:s10`.

@@ -7,7 +7,7 @@ firmware. Before: kernel 7.0.0-1019, driver 580.178.04. Settings and the 1% rule
 
 ## The references carry over
 
-The reference configuration (image `ring-det`, three draft tokens, full precision) was started
+The reference configuration (image `det`, three draft tokens, full precision) was started
 on the new host software and scored against the reference files collected before the update.
 
 | Check | Result |
@@ -43,7 +43,7 @@ or four users, 2% at sixteen, or 0.5% for prefill as noise.
 
 ## Settings tried on top of the best one
 
-All on image `ring-s3` with 0104, the 8-bit trunk and 8-bit linear attention.
+All on image `s3` with 0104, the 8-bit trunk and 8-bit linear attention.
 
 | Setting | 1 user | 4 users | 16 users | Prefill | Verdict |
 |---|---|---|---|---|---|
@@ -142,11 +142,11 @@ On that model **[estimate]**:
 Patch 0106 (ours) adds the first as `VLLM_ML5_LATENT=mxfp8`; Mistral ships these layers in
 BF16 in both models, so the loss has to be measured. The engine already has the second
 (`--quantization-config '{"lm_head":{"weight":"int8_per_channel_static"}}'`). Both are in the
-next queue on image `ring-s4`.
+next queue on image `s4`.
 
 ## Latent projections at 8 bits (patch 0106): measured
 
-Image `ring-s4`, best setting plus `VLLM_ML5_LATENT=mxfp8`. The engine's table now lists both
+Image `s4`, best setting plus `VLLM_ML5_LATENT=mxfp8`. The engine's table now lists both
 projections under the 8-bit kernel.
 
 | | 1 user | 4 users | 16 users | Prefill | Prefill path | Decode path | Tools | Coding |
@@ -178,7 +178,7 @@ next queue: the 8-bit one for speed only, the 4-bit one through the gate.
 
 ## Shared output head and three draft tokens: measured
 
-All on image `ring-s4` with patch 0106 on. The head rows run without a separate draft copy, so
+All on image `s4` with patch 0106 on. The head rows run without a separate draft copy, so
 target and drafter share one quantised head.
 
 | Setting | 1 user | 4 users | 16 users | Prefill | Accepted | Prefill path | Decode path |
@@ -198,7 +198,7 @@ target and drafter share one quantised head.
 
 ## Where this leaves the stack
 
-Image `ring-s4`, two draft tokens with the 4-bit draft head, 0104, 8-bit trunk, 8-bit linear
+Image `s4`, two draft tokens with the 4-bit draft head, 0104, 8-bit trunk, 8-bit linear
 attention, 8-bit latent projections: **50.1 / 117.4 / 243.0 tokens a second at 1 / 4 / 16
 users, 2,319 for prefill at 120K**, at +0.49% perplexity on the prefill path and +0.29% on the
 decode path. Against the morning's stack (32.0 / 89.6 / 207.7 / 2,123): +57%, +31%, +17%, +9%.

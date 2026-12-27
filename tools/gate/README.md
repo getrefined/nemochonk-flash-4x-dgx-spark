@@ -157,11 +157,11 @@ these from `tools/gate/`.
 ### Reference configuration (once)
 
 ```sh
-python3 capture.py   $URL $KEY ref.jsonl --parallel 4 --label ring-det
+python3 capture.py   $URL $KEY ref.jsonl --parallel 4 --label det
 python3 capture.py   $URL $KEY ref-rescore.jsonl --candidate ref.jsonl --parallel 4   # noise floor
 python3 compare.py   ref.jsonl ref-rescore.jsonl            # must be exactly 0: top-1 100%, NLL +0.00000
-python3 toolcalls.py $URL $KEY tools-ref.jsonl --label ring-det
-python3 coding.py    $URL $KEY code-ref.jsonl --label ring-det
+python3 toolcalls.py $URL $KEY tools-ref.jsonl --label det
+python3 coding.py    $URL $KEY code-ref.jsonl --label det
 python3 coding.py    --run code-ref.jsonl code-ref-res.jsonl --sandbox docker
 ```
 
@@ -179,11 +179,11 @@ from run-to-run noise alone.
 ### Each candidate setting
 
 ```sh
-python3 capture.py   $URL $KEY cand.jsonl --candidate ref.jsonl --parallel 4 --label ring-opt1
+python3 capture.py   $URL $KEY cand.jsonl --candidate ref.jsonl --parallel 4 --label opt1
 python3 compare.py   ref.jsonl cand.jsonl --json cand-ppl.json          # exit 0 / 1 / 2
-python3 toolcalls.py $URL $KEY tools-cand.jsonl --label ring-opt1
+python3 toolcalls.py $URL $KEY tools-cand.jsonl --label opt1
 python3 toolcalls.py --compare tools-ref.jsonl tools-cand.jsonl          # exit 0 / 1
-python3 coding.py    $URL $KEY code-cand.jsonl --label ring-opt1
+python3 coding.py    $URL $KEY code-cand.jsonl --label opt1
 python3 coding.py    --run code-cand.jsonl code-cand-res.jsonl --sandbox docker
 python3 coding.py    --compare code-ref-res.jsonl code-cand-res.jsonl    # exit 0 / 1
 python3 coding.py    --tokens code-ref.jsonl code-cand.jsonl             # reply length, no verdict
@@ -192,10 +192,10 @@ python3 coding.py    --tokens code-ref.jsonl code-cand.jsonl             # reply
 ### Decode-path settings
 
 ```sh
-python3 decode.py $URL $KEY dec-ref.jsonl  --from ref.jsonl --parallel 4 --label ring-det
-python3 decode.py $URL $KEY dec-ref2.jsonl --from ref.jsonl --parallel 4 --label ring-det
+python3 decode.py $URL $KEY dec-ref.jsonl  --from ref.jsonl --parallel 4 --label det
+python3 decode.py $URL $KEY dec-ref2.jsonl --from ref.jsonl --parallel 4 --label det
 python3 decode.py --compare dec-ref.jsonl dec-ref2.jsonl     # must be exactly 0: 100% identical
-python3 decode.py $URL $KEY dec-cand.jsonl --from ref.jsonl --parallel 4 --label ring-opt1
+python3 decode.py $URL $KEY dec-cand.jsonl --from ref.jsonl --parallel 4 --label opt1
 python3 decode.py --compare dec-ref.jsonl dec-cand.jsonl --json cand-dec.json   # exit 0 / 1 / 2
 ```
 

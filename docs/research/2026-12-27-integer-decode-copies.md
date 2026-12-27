@@ -1,14 +1,15 @@
-# `ring-s10`: 6-bit copies of the dense layers for decoding, and a two-stage `lm_head`
+# `s10`: 6-bit copies of the dense layers for decoding, and a two-stage `lm_head`
 
-2026-12-27. Two patches on top of `ring-s8`, for the time a step takes when few tokens are
-decoded at once. Weights, prefill path, sampling and drafting are as in `ring-s8`.
+2026-12-27. Two patches on top of `s8`, for the time a step takes when few tokens are
+decoded at once. Weights, prefill path, sampling and drafting are as in `s8`.
 
 **These runs used four Sparks on a 200G switch with b12x's all-reduce in its direct mode**
 (`VLLM_ALLREDUCE_B12X_ROCE_RING=0`), not the switchless ring of the earlier pages. Compare
-the rows on this page with each other, not with the `ring-s8` page. The ring has not been
-measured with `ring-s10`.
+the rows on this page with each other, not with the `s8` page. The ring has not been
+measured with `s10`. The GPU clock was not capped (2,400 to 2,500 MHz under load); the `s8` page
+was measured with a 2,200 MHz cap.
 
-## Where a one-user step went (`ring-s8`, `nsys`, all ranks alike)
+## Where a one-user step went (`s8`, `nsys`, all ranks alike)
 
 | Part | ms of 38.8 |
 |---|---:|
@@ -50,18 +51,19 @@ and the decode-path perplexity change was +0.446% instead of +0.253%.
 
 | Configuration | ms a step, 1 user | 1 user | 4 users | 16 users |
 |---|---:|---:|---:|---:|
-| `ring-s8` | 37.3 to 38.0 | 54.2 to 58.0 | 122 to 133 | 236 to 247 |
+| `s8` | 37.3 to 38.0 | 54.2 to 58.0 | 116 to 133 | 236 to 247 |
 | + two-stage head | 36.3 | 56.9 to 59.3 | 122 to 135 | 237 to 241 |
 | + 6-bit copies, up to 8 rows | 32.2 | 64.6 to 65.8 | 126 to 130 | 237 to 238 |
-| **+ 6-bit copies, up to 48 rows (`ring-s10`)** | **32.2** | **63.7 to 66.1** | **133 to 144** | **243 to 252** |
+| **+ 6-bit copies, up to 48 rows (`s10`)** | **32.2** | **63.7 to 66.3** | **133 to 144** | **243 to 255** |
 | 5-bit copies (groups of 64), up to 48 rows | 30.6 | 66.8 to 68.1 | 137 to 139 | 245 to 252 |
 
 Ranges cover temperature 0 and 1. Prefill of 46K tokens is unchanged at about 3,300 tokens a
-second; the first long prompt after a start can be slower.
+second, and of 120K at about 2,830 (`s8` 2,826, `s10` 2,827, one run each); the first long prompt
+after a start can be slower.
 
 ## Accuracy gate (against the BF16 reference)
 
-| Check | `ring-s8` | 6-bit | 5-bit |
+| Check | `s8` | 6-bit | 5-bit |
 |---|---|---|---|
 | Decode path, one request at a time | +0.260% [+0.191, +0.336] | +0.253% [+0.184, +0.320] | +0.569% [+0.482, +0.654] |
 | Decode path, 8 at a time | | +0.267% [+0.192, +0.339] | |

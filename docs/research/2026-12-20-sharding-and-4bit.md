@@ -7,7 +7,7 @@ linears drop to 4 bits under the 1% rule. Host software: kernel 7.0.0-1027, driv
 
 ## Common settings
 
-- Image `ring-s7`: patches 0102 0004 0005 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202
+- Image `s7`: patches 0102 0004 0005 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202
   0204 0106 0107 0108 0109, on the vendored b12x at `cb71676c`.
 - Two draft tokens, quantised draft head, repeatable expert kernel, ring RDMA all-reduce,
   fused linear-attention decode.

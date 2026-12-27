@@ -31,7 +31,7 @@ fixed seeds, to match the package's fixed sampling).
 
 | | 1 user | 4 users | 16 users | Prefill at 30K | Prefill at 120K | Start-up |
 |---|---|---|---|---|---|---|
-| vLLM, image `ring-s4`, 8-bit trunk, linear attention and latent | 44.6 | 110.9 | 221.0 | not taken | 2,319 | about 230 s |
+| vLLM, image `s4`, 8-bit trunk, linear attention and latent | 44.6 | 110.9 | 221.0 | not taken | 2,319 | about 230 s |
 | Hyperflare package | 42.6 | 97.6 | 218.0 | 2,831 | 2,681 | 22 s |
 | Difference | −4% | −12% | −1% | | +16% | |
 

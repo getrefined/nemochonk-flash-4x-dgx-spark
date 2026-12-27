@@ -1,9 +1,9 @@
 #!/bin/bash
 # Build an optimisation image on every node: the serving image plus the named patches from image/opt.
-#   deploy/build-opt.sh "0005" spark-m5f:ring-0005
-# Then start it with IMAGE=spark-m5f:ring-0005 deploy/serve.sh start.
+#   deploy/build-opt.sh "0005" spark-m5f:0005
+# Then start it with IMAGE=spark-m5f:0005 deploy/serve.sh start.
 # B12X=cb71676c also swaps in the vendored b12x package (image/flashinfer), which 0006 and 0011 need:
-#   B12X=cb71676c deploy/build-opt.sh "0102 0005 0011 0103" spark-m5f:ring-roce
+#   B12X=cb71676c deploy/build-opt.sh "0102 0005 0011 0103" spark-m5f:roce
 set -uo pipefail
 source "$(dirname "$(readlink -f "$0")")/lib.sh"
 PATCHES=${1:?patch numbers, e.g. "0005 0008"}; TAG=${2:?image tag}

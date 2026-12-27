@@ -1,13 +1,13 @@
 # One or more optimisation patches on top of the serving image, as its own tag, so that every
 # speed change can be measured against the reference path and switched off.
 #
-#   docker build -f image/Dockerfile.opt --build-arg PATCHES="0005" -t spark-m5f:ring-0005 image
+#   docker build -f image/Dockerfile.opt --build-arg PATCHES="0005" -t spark-m5f:0005 image
 #
 # Python only, so it builds in seconds on each node; deploy/build-opt.sh does that.
 #
 # B12X=<revision> first replaces FlashInfer's b12x package with the vendored copy in
 # image/flashinfer (see its README). Patches 0006 and 0011 need it. Nothing is downloaded.
-ARG BASE=spark-m5f:ring
+ARG BASE=spark-m5f:base
 FROM ${BASE}
 ARG PATCHES
 ARG B12X=""

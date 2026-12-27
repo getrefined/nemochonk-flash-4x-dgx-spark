@@ -7,7 +7,7 @@ were loaded.
 ## Method
 
 `deploy/probe.sh --numerics --benchmark` runs `tools/probe_collectives.py` in the serving image
-(`spark-m5f:ring`) on all four nodes at once. It builds vLLM's own tensor-parallel groups and
+(`spark-m5f:base`) on all four nodes at once. It builds vLLM's own tensor-parallel groups and
 checks all-reduce, all-gather, reduce-scatter and broadcast from every root, eagerly and in
 replayed CUDA graphs, BF16 and FP32, seven sizes from 16 bytes to 8 MiB, with rank-coded
 inputs and exact comparison.

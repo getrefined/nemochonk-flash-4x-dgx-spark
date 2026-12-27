@@ -1,6 +1,6 @@
 # Step one: where a step's time goes, draft count, prefill chunk size
 
-2026-12-19, four DGX Sparks in a ring, image `spark-m5f:ring-fast` (quantised draft head,
+2026-12-19, four DGX Sparks in a ring, image `spark-m5f:fast` (quantised draft head,
 small router kernel, RDMA all-reduce in ring mode, repeatable mode), 1M context limit. No code
 change; three questions the research round left open. Speed is `speed.py`, short prompts.
 
@@ -72,21 +72,21 @@ One user three times, then four and sixteen users. Acceptance from the engine's 
 - Keep two draft tokens.
 - Prefill needs kernel work, not settings.
 
-## The two new patches (image `ring-s1`)
+## The two new patches (image `s1`)
 
-`ring-s1` is `ring-fast` plus patches 0104 and 0105. Same settings as above, two draft tokens.
+`s1` is `fast` plus patches 0104 and 0105. Same settings as above, two draft tokens.
 
 ### 0104, fused linear-attention decode kernel
 
 | | 1 user | 4 users | 16 users | Acceptance | Prefill at 120K | Retrieval |
 |---|---|---|---|---|---|---|
-| `ring-fast` | 32.0 | 89.6 | 207.7 | 2.12 | 2,123 | 5 of 5 |
-| `ring-s1`, `VLLM_ML5_GDP_FUSED_DECODE=1` | 33.3 | 93.4 | 209.0 | 2.21 | 2,124 | 5 of 5 |
+| `fast` | 32.0 | 89.6 | 207.7 | 2.12 | 2,123 | 5 of 5 |
+| `s1`, `VLLM_ML5_GDP_FUSED_DECODE=1` | 33.3 | 93.4 | 209.0 | 2.21 | 2,124 | 5 of 5 |
 | Change | +4.1% | +4.2% | +0.6% | | none | |
 
 - A one-user step falls from 65.4 to about 63.7 ms, so the kernel saves about 1.7 ms a step.
 - Prefill does not change, as expected: the kernel only runs on decode and verify windows.
-- **Accuracy is not yet measured.** The scoring capture is byte-identical to `ring-fast`, but
+- **Accuracy is not yet measured.** The scoring capture is byte-identical to `fast`, but
   that proves nothing here. The capture scores a prompt in one prefill pass, and this kernel
   never runs in prefill. The patch computes the gates inside the kernel, so decode output can
   differ in the last bits. A decode-path check is being added to `tools/gate` for this.

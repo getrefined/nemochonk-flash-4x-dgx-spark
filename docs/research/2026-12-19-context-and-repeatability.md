@@ -1,6 +1,6 @@
 # Long context, and why two runs differ
 
-2026-12-19, four DGX Sparks in a ring, image `spark-m5f:ring`, 3-token draft model on,
+2026-12-19, four DGX Sparks in a ring, image `spark-m5f:base`, 3-token draft model on,
 `MAX_MODEL_LEN=1048576 KV_GIB=10 MAX_SEQS=16`. Everything here is measured on that machine
 unless it says otherwise.
 
@@ -61,7 +61,7 @@ into the BF16 output with `atomicAdd`, in whatever order the slices finish. BF16
 every add, so the order changes the result. Humming's `use_batch_invariant` option turns
 stream-K off; `image/opt/0102` exposes it on its own as `VLLM_HUMMING_BATCH_INVARIANT=1`.
 
-**Confirmed.** Image `spark-m5f:ring-det` (`deploy/build-opt.sh "0101 0102" spark-m5f:ring-det`)
+**Confirmed.** Image `spark-m5f:det` (`deploy/build-opt.sh "0101 0102" spark-m5f:det`)
 started with `EXTRA_ENV="-e VLLM_HUMMING_BATCH_INVARIANT=1"`:
 
 - six runs of each of two prompts give one output, bit for bit;

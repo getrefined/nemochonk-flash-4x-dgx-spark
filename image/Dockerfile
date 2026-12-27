@@ -1,7 +1,7 @@
 # Mistral 5 Flash on DGX Spark (GB10, sm_121): the serving image.
 #
 #   image/prepare-nccl.sh            # fetches NCCL at the pinned tag and applies image/nccl/series
-#   docker build -t spark-m5f:ring image
+#   docker build -t spark-m5f:base image
 #
 # Stages:
 #   compat  official vLLM nightly + the compatibility patches in image/patches (Python only).

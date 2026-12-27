@@ -8,10 +8,10 @@ scores are `tools/logprob_compare.py` against `data/baseline/2026-12-19-repeatab
 
 | Setting | Image | 1 user, tok/s | 4 users | 16 users | Top-1 agreement | NLL change, nats/token | KL (top 20) | Retrieval |
 |---|---|---|---|---|---|---|---|---|
-| Reference | `ring-det` | 25.0 | 73.6 | 181.0 | 100% | 0 | 0 | 5 of 5 |
-| + quantised draft head (`MTP_HEAD=nvfp4`) | `ring-dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
-| + MXFP8 trunk (`VLLM_ML5_TRUNK=mxfp8`) | `ring-opt1` | 32.0 | 83.7 | 186.6 | 97.61% | +0.00485 | 0.003158 | 5 of 5 |
-| + MXFP8 linear attention (`VLLM_ML5_GDP=mxfp8`) | `ring-opt1` | 34.5 | 89.8 | 203.0 | 96.86% | +0.00913 | 0.005133 | 5 of 5 |
+| Reference | `det` | 25.0 | 73.6 | 181.0 | 100% | 0 | 0 | 5 of 5 |
+| + quantised draft head (`MTP_HEAD=nvfp4`) | `dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
+| + MXFP8 trunk (`VLLM_ML5_TRUNK=mxfp8`) | `opt1` | 32.0 | 83.7 | 186.6 | 97.61% | +0.00485 | 0.003158 | 5 of 5 |
+| + MXFP8 linear attention (`VLLM_ML5_GDP=mxfp8`) | `opt1` | 34.5 | 89.8 | 203.0 | 96.86% | +0.00913 | 0.005133 | 5 of 5 |
 
 - **Draft head: free.** It changes what the drafter proposes, never what the model accepts,
   and the scores are identical at every position. Mean acceptance 2.38 tokens per step.
@@ -34,14 +34,14 @@ scores are `tools/logprob_compare.py` against `data/baseline/2026-12-19-repeatab
 
 ## The small GEMM kernel (0009), on its own
 
-Image `ring-ll` (`deploy/build-opt.sh "0102 0005 0009" spark-m5f:ring-ll`): the draft-head
+Image `ll` (`deploy/build-opt.sh "0102 0005 0009" spark-m5f:ll`): the draft-head
 setting plus patch 0009, which moves the expert router (5632 x 512, BF16 weights, FP32 result)
 to vLLM's `ll_bf16` kernel on SM12x. Same method as the table above.
 
 | Setting | Image | 1 user, tok/s | 4 users | 16 users | Top-1 agreement | NLL change, nats/token | KL (top 20) | Retrieval |
 |---|---|---|---|---|---|---|---|---|
-| Draft head (from above) | `ring-dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
-| + small GEMM kernel (0009) | `ring-ll` | 29.7 | 86.6 | 189.6 | 98.99% | -0.00172 | 0.001390 | 5 of 5 |
+| Draft head (from above) | `dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
+| + small GEMM kernel (0009) | `ll` | 29.7 | 86.6 | 189.6 | 98.99% | -0.00172 | 0.001390 | 5 of 5 |
 
 - **Faster at low load:** +5% for one user, +14% for four, no change at sixteen.
 - **Not bit-identical, and not lossy in the usual sense.** No weight or activation loses
@@ -62,8 +62,8 @@ vendored b12x.
 
 The vendored b12x (`image/flashinfer`) has an experimental neighbour-ring mode for its RDMA
 all-reduce: each rank connects only its two neighbours, and on four ranks a BF16 sum is two
-neighbour exchanges. Patch 0103 switches it on. Image `ring-roce`
-(`B12X=cb71676c deploy/build-opt.sh "0102 0005 0011 0103" spark-m5f:ring-roce`), started with
+neighbour exchanges. Patch 0103 switches it on. Image `roce`
+(`B12X=cb71676c deploy/build-opt.sh "0102 0005 0011 0103" spark-m5f:roce`), started with
 `VLLM_ALLREDUCE_B12X_ROCE=1 VLLM_ALLREDUCE_B12X_ROCE_RING=1`.
 
 **Without weights** (`deploy/probe.sh --numerics --benchmark --repeat 200` on that image): all
@@ -83,8 +83,8 @@ microseconds:
 
 | Setting | Image | 1 user, tok/s | 4 users | 16 users | Top-1 agreement | NLL change, nats/token | KL (top 20) | Retrieval |
 |---|---|---|---|---|---|---|---|---|
-| Draft head (from above) | `ring-dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
-| + RDMA all-reduce, ring mode | `ring-roce` | 30.4 | 88.0 | 194.8 | 98.87% | +0.00401 | 0.001465 | 5 of 5 |
+| Draft head (from above) | `dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
+| + RDMA all-reduce, ring mode | `roce` | 30.4 | 88.0 | 194.8 | 98.87% | +0.00401 | 0.001465 | 5 of 5 |
 
 - **Faster at low load:** +8% for one user, +16% for four, +2% for sixteen. Prefill is
   unchanged (2,043 tok/s at 120K), as expected: large messages still use NCCL.
@@ -103,7 +103,7 @@ microseconds:
 
 ## How many draft tokens
 
-Image `ring-dh`, one request of 600 tokens, acceptance from the engine's counters:
+Image `dh`, one request of 600 tokens, acceptance from the engine's counters:
 
 | Draft tokens | 1 user, tok/s | 4 users | Tokens per step | Step time |
 |---|---|---|---|---|
@@ -119,16 +119,16 @@ the second does is not known.
 
 ## Everything that keeps full precision, together
 
-Image `ring-fast` (`B12X=cb71676c deploy/build-opt.sh "0102 0005 0009 0011 0103"
-spark-m5f:ring-fast`), started with `MTP=2 MTP_HEAD=nvfp4` and the two RDMA variables: the
+Image `fast` (`B12X=cb71676c deploy/build-opt.sh "0102 0005 0009 0011 0103"
+spark-m5f:fast`), started with `MTP=2 MTP_HEAD=nvfp4` and the two RDMA variables: the
 quantised draft head, the small GEMM kernel, the RDMA all-reduce in ring mode, and two draft
 tokens instead of three. No weight or activation is quantised.
 
 | Setting | Image | 1 user, tok/s | 4 users | 16 users | Top-1 agreement | NLL change, nats/token | KL (top 20) | Retrieval |
 |---|---|---|---|---|---|---|---|---|
-| Reference, 3 draft tokens | `ring-det` | 25.0 | 73.6 | 181.0 | 100% | 0 | 0 | 5 of 5 |
-| Draft head only | `ring-dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
-| All four together | `ring-fast` | 32.1 | 90.2 | 206.8 | 98.12% | +0.00154 | 0.001554 | 5 of 5 |
+| Reference, 3 draft tokens | `det` | 25.0 | 73.6 | 181.0 | 100% | 0 | 0 | 5 of 5 |
+| Draft head only | `dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
+| All four together | `fast` | 32.1 | 90.2 | 206.8 | 98.12% | +0.00154 | 0.001554 | 5 of 5 |
 
 - **+28% for one user, +23% for four, +14% for sixteen** over the reference, the same
   one-user speed as the MXFP8 trunk gives (32.0) without quantising anything.
@@ -143,7 +143,7 @@ tokens instead of three. No weight or activation is quantised.
 
 ## The b12x expert kernel (0006)
 
-Image `ring-b12x` (`B12X=cb71676c deploy/build-opt.sh "0102 0005 0006" spark-m5f:ring-b12x`),
+Image `b12x` (`B12X=cb71676c deploy/build-opt.sh "0102 0005 0006" spark-m5f:b12x`),
 started with `EXTRA_ARGS="--moe-backend b12x"`. The engine reports
 `B12xExperts [w=mxfp4, a=mxfp8]` for all 37 expert layers: b12x quantises the activations
 going into the experts to MXFP8 (W4A8), where Humming on this chip keeps them in BF16
@@ -151,8 +151,8 @@ going into the experts to MXFP8 (W4A8), where Humming on this chip keeps them in
 
 | Setting | Image | 1 user, tok/s | 4 users | 16 users | Top-1 agreement | NLL change, nats/token | KL (top 20) | Retrieval |
 |---|---|---|---|---|---|---|---|---|
-| Draft head, Humming experts | `ring-dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
-| Draft head, b12x experts | `ring-b12x` | 27.0 | 80.9 | 187.5 | 98.12% | +0.00488 | 0.002070 | 5 of 5 |
+| Draft head, Humming experts | `dh` | 28.2 | 75.7 | 190.9 | 100.00% | 0.00000 | 0.000000 | 5 of 5 |
+| Draft head, b12x experts | `b12x` | 27.0 | 80.9 | 187.5 | 98.12% | +0.00488 | 0.002070 | 5 of 5 |
 
 - **No gain for one user or sixteen** (-4% and -2%); +7% for four.
 - **It does not repeat:** two captures of the same prompts differ. The repeatable mode here

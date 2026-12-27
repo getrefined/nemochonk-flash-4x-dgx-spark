@@ -1,4 +1,4 @@
-# First gated queue: six settings on image `ring-s3`
+# First gated queue: six settings on image `s3`
 
 2026-12-19. Six settings run back to back on one image, three of them through the full
 accuracy gate (`tools/gate`). Host software during the run: kernel 7.0.0-1019, driver
@@ -6,10 +6,10 @@ accuracy gate (`tools/gate`). Host software during the run: kernel 7.0.0-1019, d
 
 ## Common settings
 
-- Image `ring-s3`: patches 0102 0004 0005 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204.
+- Image `s3`: patches 0102 0004 0005 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204.
 - Two draft tokens, quantised draft head, repeatable expert kernel, ring RDMA all-reduce.
 - 0104 (fused linear-attention decode) is on in every row below.
-- Reference for the gate: image `ring-det`, three draft tokens, repeatable expert kernel,
+- Reference for the gate: image `det`, three draft tokens, repeatable expert kernel,
   everything at full precision. Scoring is serial (one request at a time).
 - The 1% rule: perplexity may rise by at most 1% against the reference, on the prefill
   path and on the decode path; no new malformed tool calls. Coding tasks and tool cases
@@ -22,7 +22,7 @@ length.
 
 | Setting | 1 user | 4 users | 16 users | Prefill | Accepted |
 |---|---|---|---|---|---|
-| Before 0104 (`ring-fast`, for scale) | 32.0 | 89.6 | 207.7 | 2,123 | 2.12 |
+| Before 0104 (`fast`, for scale) | 32.0 | 89.6 | 207.7 | 2,123 | 2.12 |
 | 0104 only | 33.2 | 92.8 | 210.6 | 2,126 | 2.16 |
 | + 0201 activation kernel | 33.1 | 92.7 | 209.2 | 2,123 | 2.22 |
 | + whole-graph capture and compile mode 3 | 33.9 | 92.7 | 208.4 | 2,128 | 2.19 |
@@ -47,7 +47,7 @@ All three pass. The three quick settings (0201, graph settings, warm-up) were no
 ## Reading
 
 - **The two 8-bit steps are the first large gain.** One user goes from 33.2 to 46.3 tokens
-  a second (+39% on top of 0104, +45% against `ring-fast`), sixteen users from 210.6 to
+  a second (+39% on top of 0104, +45% against `fast`), sixteen users from 210.6 to
   230.9 (+10%), prefill from 2,126 to 2,274 (+7%). The cost is 0.4% of perplexity on the
   prefill path and 0.25% on the decode path, inside the 1% rule with room left.
 - **Linear attention at 8 bits gains more than the trunk at 8 bits** for one user (+7.7
@@ -71,8 +71,8 @@ The gate's first run found that scoring 16 requests at once disagrees with scori
 time by far more than rounding: on prompt text, top-1 agreement 89.6%, KL 0.053, largest
 difference 10.6 nats. That was recorded as a possible defect in batched prefill.
 
-This queue weakens that reading. Serial scoring on `ring-s3` against serial scoring on
-`ring-det`, with no batching on either side, gives the same figures: top-1 agreement
+This queue weakens that reading. Serial scoring on `s3` against serial scoring on
+`det`, with no batching on either side, gives the same figures: top-1 agreement
 89.58%, KL 0.0526, largest difference 11.3 nats on prompt text, and KL 0.0015 on the
 continuation in both cases.
 
