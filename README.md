@@ -13,7 +13,7 @@ ring with no switch, or through a switch.**
 | `s7`: trunk, linear attention and latent projections in MXFP8, up-projection split across the Sparks | capped | 51.5 | 119 | 242 | 2,319 | +0.46% / +0.27% |
 | `s8`: + `b12x 84fa0d61` W4A8 MoE & CuTe-DSL GDP prefill, lossless BF12 `lm_head`, shared-expert overlap, 16K chunks, `block`/`probabilistic` MTP-2 | capped | 53.6 | 122 | 248 | 2,753 | +0.49% / +0.25% |
 | `s8` through a switch | uncapped | 54 to 56 | 116 to 129 | 237 to 247 | 2,826 | same weights / +0.26% |
-| **`s10`: + 6-bit copies of the dense layers for decoding, two-stage `lm_head`, through a switch (the default)** | uncapped | **66** | **133 to 139** | **249 to 255** | **2,827** | **+0.48% / +0.25%** |
+| **`s10`: + 6-bit copies of the dense layers for decoding, two-stage `lm_head`, through a switch (the default)** | uncapped | **66** | **130 to 139** | **249 to 255** | **2,827** | **+0.48% / +0.25%** |
 
 All at temperature 0. "Capped" is a 2,200 MHz limit on the GPU clock that these Sparks ran with
 for cooling; uncapped they hold 2,400 to 2,500 MHz under load. The cap came off and the switch
@@ -42,6 +42,51 @@ activations, a shared output head and a third draft token. See
 Mistral's reference engine, a vLLM fork, supports datacenter Blackwell (SM100/SM103) and Hopper
 (SM90). A DGX Spark's GB10 is SM121 and is not on that list. This repo is the work to close
 that gap and to run the model tensor-parallel across four Sparks cabled in a ring.
+
+## What each step added
+
+Total output tokens per second at temperature 0. Each gain is for one user, against the row above it.
+
+| Step | 1 user | Gain | 4 users | 16 users | Prefill at 120K | Perplexity change |
+|---|---|---|---|---|---|---|
+| Mistral's weights as shipped, 3 draft tokens | 25.0 | | 73.6 | 181 | | reference |
+| Quantised draft head | 28.2 | +13% | 75.7 | 191 | | none |
+| RDMA all-reduce, small-matrix kernel, 2 draft tokens instead of 3 | 32.1 | +14% | 90.2 | 207 | 2,123 | not lossy |
+| Fused linear-attention kernel for decoding | 33.2 | +3% | 92.8 | 211 | 2,126 | −0.01% / +0.07% |
+| Trunk in MXFP8 | 38.6 | +16% | 99.6 | 217 | 2,184 | +0.22% / +0.23% |
+| Linear attention in MXFP8 | 46.3 | +20% | 109 | 231 | 2,274 | +0.41% / +0.25% |
+| Host update: kernel, driver and firmware | 48.3 | +4% | 114 | 239 | 2,292 | same |
+| Latent projections in MXFP8 | 49.8 | +3% | 116 | 240 | 2,325 | +0.49% / +0.29% |
+| Latent up-projection split across the Sparks (`s7`) | 51.5 | +3% | 119 | 242 | 2,319 | +0.46% / +0.27% |
+| `b12x` expert and linear-attention prefill kernels, BF12 `lm_head` | 51.2 | 0% | 121 | 245 | 2,689 | |
+| 16K prefill chunks, larger KV cache | 50.9 | 0% | 122 | 249 | 2,747 | |
+| `block` / `probabilistic` drafting | 51.7 | +2% | 122 | 244 | 2,746 | |
+| 2-bit draft head, shared experts overlapped (`s8`) | 53.6 | +4% | 122 | 248 | 2,753 | +0.49% / +0.25% |
+| 200G switch instead of the ring, GPU clock cap removed | 54 to 56 | about +3% | 116 to 129 | 237 to 247 | 2,826 | |
+| Two-stage `lm_head` | 57 to 59 | about +4% | 122 to 135 | 237 to 241 | | +0.49% / +0.22% |
+| 6-bit copies of the dense layers, for steps of up to 8 rows | 65 to 66 | about +13% | 126 to 130 | 237 to 238 | | +0.48% / +0.25% |
+| The same copies for steps of up to 48 rows (`s10`) | 66 | 0% | 130 to 139 | 249 to 255 | 2,827 | +0.48% / +0.27% |
+
+**From 25 to 66 tok/s for one user, 2.6 times as fast.** Perplexity changes are on the prefill path, then the decode path,
+against the weights as shipped; blank means that step was not scored on its own.
+
+- Gains depend on the order: the same change would add a different amount somewhere else in the list.
+- Rows measured on different days can differ by a few percent, so treat steps of 3% or less as small rather than exact.
+- `block` / `probabilistic` drafting matters most at temperature 1, where one user went from 46.9 to 52.5 tok/s.
+- The GPU clock was capped at 2,200 MHz for every row above the switch.
+
+**Tried and left out**
+
+| Change | Result |
+|---|---|
+| Linear attention in 4-bit MXFP4 | Failed the accuracy check: +2.00% / +0.97% |
+| Everything in 4-bit MXFP4 | 61.5 tok/s at the time, but +3.28% / +1.86% |
+| Latent projections in 4-bit | Within the limit, but no faster |
+| 3 or 4 draft tokens on `s10` | 62 to 66 and 59 to 63 tok/s, against 65 to 67 with 2 |
+| Whole-graph capture, compile mode 3 | No gain |
+| 24K prefill chunks | Slower (2,510 tok/s), and ran out of memory |
+
+Details are in the [research notes](docs/research/).
 
 ## Start here
 
