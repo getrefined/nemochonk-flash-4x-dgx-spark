@@ -25,3 +25,6 @@ copyright; the README beside each part gives the revision and what was changed.
   parts as its own NOTICE lists)
   image/flashinfer/b12x-cb71676c.tar.gz, with its licence files inside the archive.
   image/opt patch 0109 changes one function of it.
+- Basalt (MIT)
+  The idea behind image/opt patch 0120, storing an expert matrix by column so that columns
+  with a zero activation are not read. No code was copied.

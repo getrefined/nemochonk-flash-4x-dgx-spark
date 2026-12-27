@@ -1,0 +1,257 @@
+--- a/vllm/model_executor/layers/fused_moe/b12x.py
++++ b/vllm/model_executor/layers/fused_moe/b12x.py
+@@ -5,6 +5,8 @@
+ from collections.abc import Iterable
+ from typing import Any
+ 
++import os
++
+ import torch
+ 
+ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+@@ -948,3 +950,183 @@
+ 
+     def moe_sum(self, input: torch.Tensor, output: torch.Tensor) -> None:
+         raise NotImplementedError("LoRA is not supported for B12xExperts")
++
++
++# ---- zero-skipping for the routed experts' second matrix (w2) ----
++# VLLM_ML5_ZERO_SKIP_ROWS=48 switches it on; the library is built from zero_skip.cu with the image. w2 is rewritten in place in column order (same bytes) with its own
++# copy of the scales. Steps of up to ROWS rows skip the columns whose activation is zero; larger ones (prompts) first rebuild the
++# layer's b12x tiles in one scratch buffer that all layers share.
++def _install_zero_skip() -> None:
++    import copy as cp
++    import ctypes
++    import dataclasses
++    import sys
++
++    import b12x.moe.fused_moe._impl  # noqa: F401
++    from b12x.moe._shared.kernels import tiny_decode as td
++
++    rows = int(os.environ.get("VLLM_ML5_ZERO_SKIP_ROWS", "48"))
++    ptr, num = ctypes.c_void_p, ctypes.c_int
++    lib = ctypes.CDLL(os.environ.get("VLLM_ML5_ZERO_SKIP_LIB", "/opt/spark-m5f/libzskip.so"))
++    lib.zs_bytes.restype, lib.zs_bytes.argtypes = ctypes.c_size_t, [num, num]
++    lib.zs_build.argtypes = [ptr, ptr, ptr, ptr, num, ptr]
++    lib.zs_tile.argtypes = [ptr, ptr, num, ptr]
++    lib.zs_run.argtypes = [ptr, ptr, ptr, ptr, num, ptr, ptr, ptr, num, num, num, ctypes.c_float, ptr]
++    scales: dict[int, torch.Tensor] = {}  # w2 address -> scales in column order
++    twins: dict[int, Any] = {}  # w2 address -> the same package with w2 pointing at the scratch tiles
++    tiles: list[torch.Tensor] = []
++    sums: list[torch.Tensor] = []  # FP32 output sums, always left at zero
++    calls = [0]
++
++    def need(ok, what: str) -> None:  # not `assert`: python -O would drop it
++        if not ok:
++            raise RuntimeError(f"zero-skip: {what}")
++
++    def stream():
++        return torch.cuda.current_stream().cuda_stream
++
++    def twin(obj, old, new, depth=0):
++        if isinstance(obj, torch.Tensor):
++            return new.view(obj.dtype).reshape(obj.shape) if obj.data_ptr() == old else obj
++        if depth > 5:
++            return obj
++        if isinstance(obj, (tuple, list)) and type(obj) in (tuple, list):
++            items = [twin(v, old, new, depth + 1) for v in obj]
++            return type(obj)(items) if any(a is not b for a, b in zip(items, obj)) else obj
++        if isinstance(obj, dict):
++            items = {k: twin(v, old, new, depth + 1) for k, v in obj.items()}
++            return items if any(items[k] is not obj[k] for k in obj) else obj
++        if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
++            changed = {}
++            for f in dataclasses.fields(obj):
++                value = getattr(obj, f.name)
++                other = twin(value, old, new, depth + 1)
++                if other is not value:
++                    changed[f.name] = other
++            if changed:
++                obj = cp.copy(obj)
++                for name, value in changed.items():
++                    object.__setattr__(obj, name, value)
++        return obj
++
++    def convert(prepared) -> int:
++        w2 = prepared.w2_fp4
++        key = w2.data_ptr()
++        if key in twins:
++            return key
++        if _is_current_stream_capturing():
++            raise RuntimeError("zero-skip: experts must be converted before CUDA capture")
++        experts, k, n = (int(getattr(prepared, x)) for x in ("num_experts", "hidden_size", "intermediate_size"))
++        size = lib.zs_bytes(experts, 0)
++        if (
++            (k, n) != (1536, 1792)
++            or w2.numel() * w2.element_size() != size
++            or (tiles and tiles[0].numel() != size)
++        ):
++            print(f"zero-skip: left as is, {experts} x {k} x {n}", flush=True)
++            twins[key] = None
++            return key
++        with torch.inference_mode():
++            need(w2.is_contiguous() and prepared.w2_blockscale.is_contiguous(), "weights are not contiguous")
++            sfb = prepared.w2_blockscale.view(torch.uint8)
++            need(int(sfb.min()) > 0 and int(sfb.max()) < 255, "a scale is 0 or 255, which the kernel does not decode")
++            if not sums:
++                sums.append(torch.zeros(rows * k, dtype=torch.float32, device=w2.device))
++            if not tiles:
++                tiles.append(torch.empty(lib.zs_bytes(experts, 0), dtype=torch.uint8, device=w2.device))
++            own = torch.empty(lib.zs_bytes(experts, 1), dtype=torch.uint8, device=w2.device)
++            flat = w2.view(torch.uint8).reshape(-1)
++            err = lib.zs_build(key, prepared.w2_blockscale.data_ptr(), tiles[0].data_ptr(), own.data_ptr(), experts, stream())
++            need(err == 0, f"build failed: {err}")
++            before = flat[:: 4097].clone()
++            flat.copy_(tiles[0])
++            err = lib.zs_tile(key, tiles[0].data_ptr(), experts, stream())
++            need(err == 0, f"tile failed: {err}")
++            need(torch.equal(tiles[0][:: 4097], before), "rebuilt tiles differ from the original")
++        scales[key], twins[key] = own, twin(prepared, key, tiles[0])
++        need(twins[key].w2_fp4.data_ptr() == tiles[0].data_ptr(), "the prompt package does not use the scratch tiles")
++        print(f"zero-skip: {len(scales)} layers in column order", flush=True)
++        return key
++
++    run_plan = globals()["_run_b12x_moe_plan"]
++
++    def run(*, hidden_states, prepared, **kw):
++        key = convert(prepared)
++        small = int(hidden_states.shape[0]) <= rows
++        if twins[key] is not None and not small:
++            err = lib.zs_tile(key, tiles[0].data_ptr(), int(prepared.num_experts), stream())
++            need(err == 0, f"tile failed: {err}")
++            prepared = twins[key]
++        before = calls[0]
++        run_plan(hidden_states=hidden_states, prepared=prepared, **kw)
++        need(twins[key] is None or (calls[0] != before) == small, "b12x chose another kernel than the weight order fits")
++
++    globals()["_run_b12x_moe_plan"] = run
++    load = B12xExperts.process_weights_after_loading
++
++    def reload(self, layer):  # new weights arrive as tiles, perhaps at an old address
++        for package in (self._prepared_experts, None):
++            if package is not None:
++                scales.pop(package.w2_fp4.data_ptr(), None)
++                twins.pop(package.w2_fp4.data_ptr(), None)
++        load(self, layer)
++        key = self._prepared().w2_fp4.data_ptr()
++        scales.pop(key, None)
++        twins.pop(key, None)
++
++    B12xExperts.process_weights_after_loading = reload
++
++    def wrap(impl, original):
++        def launch(**kw):
++            key = kw["w2_storage"].data_ptr()
++            own = scales.get(key)
++            if own is None:
++                need(not (tiles and key == tiles[0].data_ptr()), "scratch tiles in a small step")
++                return original(**kw)
++            m, k, n, topk, experts = (kw[x] for x in ("m", "k", "n", "num_topk", "weight_E"))
++            a, ids, weights, out = kw["a"], kw["launch_ids"], kw["flat_weights"], kw["scatter_output"].reshape(-1)
++            fc1, _ = impl._get_tiny_decode_kernel(
++                experts, m, k, n, topk, device=a.device, topk_ids_dtype=ids.dtype, activation=kw["activation"],
++                swiglu_limit=kw.get("swiglu_limit"), relu2_clamp_scale=kw["relu2_clamp_scale"], weight_pack="standard")
++            inter = kw["micro_intermediate"].view(torch.float32).reshape(-1)[: m * topk * n]
++            need(inter.numel() == m * topk * n and m <= rows, "the intermediate buffer is too small")
++            need(kw["scatter_output"].is_contiguous() and a.is_contiguous(), "input or output is not contiguous")
++            need(kw["activation"] == "clamped_relu2" and kw.get("weight_pack", "standard") == "standard", "unexpected activation or weight pack")
++            need(ids.dtype in (torch.int32, torch.int64), "unexpected expert id type")
++            inter.zero_()
++            c, wide = td.cutlass, ids.dtype != torch.int32
++
++            def p(dt, t, align=16):
++                return td.make_ptr(dt, t.data_ptr(), td.cute.AddressSpace.gmem, assumed_align=align)
++
++            fc1(p(c.BFloat16, a.reshape(-1)), p(c.Uint8, kw["w1_storage"].view(torch.uint8)),
++                p(c.Uint8, kw["w1_scale_storage"].view(torch.uint8)), p(c.Float32, inter),
++                p(c.Uint8, kw["w2_storage"].view(torch.uint8)), p(c.Uint8, kw["w2_scale_storage"].view(torch.uint8)),
++                p(c.Int64 if wide else c.Int32, ids, 8 if wide else 4), p(c.Float32, weights, 4),
++                p(c.BFloat16, out), td.current_cuda_stream())
++            err = lib.zs_run(inter.data_ptr(), key, own.data_ptr(), ids.data_ptr(), int(wide), weights.data_ptr(),
++                             sums[0].data_ptr(), out.data_ptr(), m * topk, topk, experts, float(kw["relu2_clamp_scale"]), stream())
++            need(err == 0, f"launch failed: {err}")
++            calls[0] += 1
++
++        return launch
++
++    limit = td.tiny_decode_max_tokens
++
++    def raised(activation, num_experts=None, **kw):
++        kw.setdefault("sparse_max_tokens", rows)
++        return limit(activation, num_experts, **kw)
++
++    done = 0
++    for name, module in list(sys.modules.items()):
++        if name.endswith("moe._shared.kernels.tiny_decode"):
++            module.tiny_decode_max_tokens = raised
++        if name.endswith("moe.fused_moe._impl") and hasattr(module, "_launch_tiny_decode_flat"):
++            module._launch_tiny_decode_flat = wrap(module, module._launch_tiny_decode_flat)
++            module._MICRO_MAX_TOKENS = rows
++            done += 1
++    print(f"zero-skip: installed in {done} module(s), up to {rows} rows", flush=True)
++
++
++if int(os.environ.get("VLLM_ML5_ZERO_SKIP_ROWS", "0")) > 0:
++    _install_zero_skip()
+--- a/vllm/model_executor/layers/fused_moe/zero_skip.cu
++++ b/vllm/model_executor/layers/fused_moe/zero_skip.cu
+@@ -0,0 +1,59 @@
++// zskip.cu : routed experts' second matrix read by column, skipping columns whose activation is zero. Replaces phase 2 of b12x's
++// tiny_decode for 1-8 rows. Column layout with skipping: idea from Basalt (MIT). Per expert: N columns of K/2 bytes, then N/32 groups of K scales.
++// Build (in the engine image): nvcc -O3 -arch=sm_121 -std=c++17 -shared -Xcompiler -fPIC -cudart shared zskip.cu -o libzskip.so
++#include <cstdint>
++#include <cuda_runtime.h>
++#include <cuda_fp16.h>
++constexpr int K=1536,N=1792,G=N/32,TR=256,NT=K/TR,KT=N/128; constexpr size_t COLB=K/2,WB=size_t(N)*COLB,SB=size_t(G)*K;
++__device__ __forceinline__ void swp(uint32_t&a,uint32_t&b,int s,uint32_t m){ uint32_t t=((a>>s)^b)&m; b^=t; a^=t<<s; }
++__device__ __forceinline__ uint32_t unsplit(uint32_t x){ uint32_t r=0; for(int i=0;i<4;i++) r|=((x>>(8*i))&15u)<<(4*i)|((x>>(8*i+4))&15u)<<(4*i+16); return r; }
++__global__ void build(const uint32_t* src,const uint8_t* sfb,uint8_t* dst,uint8_t* dsc,int presplit){ // b12x tiles -> columns; a block = one tile
++    const int b=blockIdx.x,kt=b%KT,nt=(b/KT)%NT,t=threadIdx.x,l=t&31,w=t>>5; const size_t e=b/(KT*NT);
++    const uint32_t* S=src+(e*NT*KT+nt*KT+kt)*4096; const uint8_t* F=sfb+(e*NT*KT+nt*KT+kt)*1024; uint8_t* D=dst+e*WB; uint8_t* Q=dsc+e*SB;
++    for(int g=w;g<16;g+=8){ uint32_t v[8]; for(int r=0;r<8;r++){ uint32_t x=S[(g>>2)<<10|(l>>2)<<7|r<<4|(g&3)<<2|(l&3)]; v[r]=presplit?unsplit(x):x; }
++        for(int i=0;i<4;i++) swp(v[i],v[i+4],16,0xFFFFu); for(int i=0;i<8;i+=4){ swp(v[i],v[i+2],8,0xFF00FFu); swp(v[i+1],v[i+3],8,0xFF00FFu); } for(int i=0;i<8;i+=2) swp(v[i],v[i+1],4,0x0F0F0F0Fu);
++        for(int c=0;c<8;c++) *(uint32_t*)(D+size_t(kt*128+g*8+c)*COLB+nt*128+l*4)=v[c]; }
++    for(int k=0;k<4;k++) Q[size_t(kt*4+k)*K+nt*256+t]=F[(t>>5)*128+((t>>3)&3)*32+(t&7)*4+k];
++}
++__device__ __forceinline__ void dec4(uint32_t x,float&a,float&b,float&c,float&d){
++    uint32_t hi=__byte_perm(0x3F3F3F00u,0x40404040u,x),lo=__byte_perm(0xC0800000u,0xC0804000u,x); hi|=((x&0x8u)<<4)|((x&0x80u)<<8)|((x&0x800u)<<12)|((x&0x8000u)<<16);
++    uint32_t p=__byte_perm(lo,hi,0x5140u),q=__byte_perm(lo,hi,0x7362u); a=__uint_as_float(p<<16); b=__uint_as_float(p&0xFFFF0000u); c=__uint_as_float(q<<16); d=__uint_as_float(q&0xFFFF0000u); }
++__device__ __forceinline__ uint32_t bf2(float lo,float hi){ uint32_t r; asm("cvt.rn.satfinite.bf16x2.f32 %0, %1, %2;":"=r"(r):"f"(hi),"f"(lo)); return r; }
++__device__ __forceinline__ float relu2(float x,float s,float is){ if(!(x>0.f)) return 0.f; float c=__uint_as_float(bf2(s*tanhf(x*is),0.f)<<16); return __half2float(__float2half_rn(c*c)); }
++template<class ID,int NW,int U,int P> __global__ void sparse(const float* inter,const uint8_t* W,const uint8_t* Z,const ID* ids,const float* rw,float* out,int topk,int E,float s,float is){
++    constexpr int GP=G/P,NP=GP*32; __shared__ float act[NP]; __shared__ uint32_t mask[GP]; __shared__ int pre[GP+1]; __shared__ uint16_t list[NP]; __shared__ __align__(16) uint32_t sc[GP][TR/4]; __shared__ float red[NW][TR];
++    const int b=blockIdx.x,part=b%P,tile=(b/P)%NT,r=b/(P*NT),t=threadIdx.x,w=t>>5,l=t&31,c0=part*NP; const long long id=ids[r]; if(id<0||id>=E) return;
++    const uint8_t* X=W+size_t(id)*WB; const uint8_t* Y=Z+size_t(id)*SB;
++    for(int i=t;i<GP*16;i+=NW*32) *(uint4*)&sc[i>>4][(i&15)*4]=*(const uint4*)(Y+size_t(c0/32+(i>>4))*K+tile*TR+(i&15)*16);
++    for(int g=w;g<GP;g+=NW){ float x=relu2(inter[size_t(r)*N+c0+g*32+l],s,is); act[g*32+l]=x; uint32_t m=__ballot_sync(~0u,x!=0.f); if(!l) mask[g]=m; }
++    __syncthreads(); if(t<=GP){ int q=0; for(int g=0;g<t;g++) q+=__popc(mask[g]); pre[t]=q; }
++    __syncthreads(); for(int g=w;g<GP;g+=NW){ uint32_t m=mask[g]; if(m>>l&1) list[pre[g]+__popc(m&((1u<<l)-1))]=g*32+l; }
++    __syncthreads(); const int T=pre[GP]; const uint8_t* C=X+size_t(c0)*COLB+tile*(TR/2)+l*4; float acc[8]={0,0,0,0,0,0,0,0};
++    for(int i0=w*U;i0<T;i0+=NW*U){ uint32_t v[U]; int c[U];
++        #pragma unroll
++        for(int u=0;u<U;u++){ bool ok=i0+u<T; c[u]=ok?list[i0+u]:-1; v[u]=ok?__ldg((const uint32_t*)(C+size_t(c[u])*COLB)):0u; }
++        #pragma unroll
++        for(int u=0;u<U;u++) if(c[u]>=0){ float x=act[c[u]]; uint32_t s0=sc[c[u]>>5][l*2],s1=sc[c[u]>>5][l*2+1]; float a[8]; dec4(v[u]&0xFFFF,a[0],a[1],a[2],a[3]); dec4(v[u]>>16,a[4],a[5],a[6],a[7]);
++            #pragma unroll
++            for(int j=0;j<4;j++){ acc[j]+=a[j]*(x*__uint_as_float((s0>>(8*j)&0xFFu)<<23)); acc[4+j]+=a[4+j]*(x*__uint_as_float((s1>>(8*j)&0xFFu)<<23)); } } }
++    #pragma unroll
++    for(int j=0;j<8;j++) red[w][l*8+j]=acc[j];
++    __syncthreads(); if(T) for(int i=t;i<TR;i+=NW*32){ float p=0; for(int k=0;k<NW;k++) p+=red[k][i]; atomicAdd(&out[size_t(r/topk)*K+tile*TR+i],p*rw[r]); }
++}
++__global__ void tile(const uint8_t* src,uint32_t* dst){ // columns -> b12x tiles (standard pack)
++    __shared__ __align__(16) uint32_t sm[4096]; const int b=blockIdx.x,kt=b%KT,nt=(b/KT)%NT,t=threadIdx.x,l=t&31,w=t>>5; const size_t e=b/(KT*NT);
++    const uint8_t* S=src+e*WB+nt*128+l*4; uint32_t* D=dst+(e*NT*KT+nt*KT+kt)*4096;
++    for(int g=w;g<16;g+=8){ uint32_t v[8]; for(int c=0;c<8;c++) v[c]=__ldg((const uint32_t*)(S+size_t(kt*128+g*8+c)*COLB));
++        for(int i=0;i<4;i++) swp(v[i],v[i+4],16,0xFFFFu); for(int i=0;i<8;i+=4){ swp(v[i],v[i+2],8,0xFF00FFu); swp(v[i+1],v[i+3],8,0xFF00FFu); } for(int i=0;i<8;i+=2) swp(v[i],v[i+1],4,0x0F0F0F0Fu);
++        for(int r=0;r<8;r++) sm[(g>>2)<<10|(l>>2)<<7|r<<4|(g&3)<<2|(l&3)]=v[r]; }
++    __syncthreads(); for(int i=t;i<1024;i+=256) ((uint4*)D)[i]=((uint4*)sm)[i];
++}
++__global__ void finish(float* sum,uint32_t* out,int words){ // FP32 sums -> BF16 output, and clear the sums for the next layer
++    for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<words;i+=gridDim.x*blockDim.x){ float2 v=((float2*)sum)[i]; out[i]=bf2(v.x,v.y); ((float2*)sum)[i]=make_float2(0.f,0.f); } }
++extern "C" size_t zs_bytes(int E,int scales){ return size_t(E)*(scales?SB:WB); }
++extern "C" int zs_build(const void* w2,const void* sfb,void* W,void* S,int E,void* st){ build<<<E*NT*KT,256,0,(cudaStream_t)st>>>((const uint32_t*)w2,(const uint8_t*)sfb,(uint8_t*)W,(uint8_t*)S,0); return cudaGetLastError(); }
++extern "C" int zs_tile(const void* W,void* w2,int E,void* st){ tile<<<E*NT*KT,256,0,(cudaStream_t)st>>>((const uint8_t*)W,(uint32_t*)w2); return cudaGetLastError(); }
++extern "C" int zs_run(const void* inter,const void* W,const void* S,const void* ids,int id64,const void* rw,void* sum,void* out,int rt,int topk,int E,float s,void* st){ const int B=rt*NT*4;
++    if(id64) sparse<int64_t,4,8,4><<<B,128,0,(cudaStream_t)st>>>((const float*)inter,(const uint8_t*)W,(const uint8_t*)S,(const int64_t*)ids,(const float*)rw,(float*)sum,topk,E,s,1.f/s);
++    else sparse<int32_t,4,8,4><<<B,128,0,(cudaStream_t)st>>>((const float*)inter,(const uint8_t*)W,(const uint8_t*)S,(const int32_t*)ids,(const float*)rw,(float*)sum,topk,E,s,1.f/s);
++    int words=rt/topk*K/2; finish<<<(words+255)/256,256,0,(cudaStream_t)st>>>((float*)sum,(uint32_t*)out,words); return cudaGetLastError(); }

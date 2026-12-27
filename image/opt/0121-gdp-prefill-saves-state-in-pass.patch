@@ -1,0 +1,125 @@
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+@@ -661,6 +661,12 @@
+ if _GDP_B12X_PREFILL:
+     logger.info("GDP prefill: b12x SM12x CuTe-DSL kernel (VLLM_ML5_GDP_B12X_PREFILL=1).")
+ 
++# VLLM_ML5_GDP_B12X_CHECKPOINT=1: the b12x prefill saves the prefix-cache state inside a pass, so a prompt's tail needs no pass of its own.
++_GDP_B12X_CHECKPOINT = (
++    _GDP_B12X_PREFILL
++    and os.environ.get("VLLM_ML5_GDP_B12X_CHECKPOINT", "0") == "1"
++)
++
+ _B12X_GDP_PREFILL_CACHE: dict[tuple, tuple] = {}
+ 
+ 
+@@ -678,6 +684,8 @@
+     prefill_has_state: torch.Tensor,
+     prefill_starts: torch.Tensor,
+     output: torch.Tensor,
++    checkpoint_indices: torch.Tensor | None = None,
++    checkpoint_offsets: torch.Tensor | None = None,
+ ) -> None:
+     from b12x.preparation import PreparationSession
+     from b12x.preparation.types import PreparedCall
+@@ -721,6 +729,7 @@
+         max_tokens,
+         max_seqs,
+         inv,
++        checkpoint_indices is not None,
+     )
+     cached = _B12X_GDP_PREFILL_CACHE.get(key)
+     if cached is None:
+@@ -733,7 +742,7 @@
+             num_householder=num_householder,
+             qk_l2norm=True,
+             fused_gate=True,
+-            checkpoint_export=False,
++            checkpoint_export=checkpoint_indices is not None,
+             null_state_index=null_slot,
+         )
+         decl = gdp_prefill.plan(caps, invocation=inv)
+@@ -756,6 +765,8 @@
+                 cu_seqlens=cu_seqlens,
+                 initial_state_indices=init_idx,
+                 final_state_indices=final_idx,
++                checkpoint_state_indices=checkpoint_indices,
++                checkpoint_offsets=checkpoint_offsets,
+                 num_seqs=num_seqs_t,
+                 num_tokens=num_tokens_t,
+                 output=out_c,
+@@ -763,7 +774,8 @@
+             return PreparedCall(run=lambda: prepared_state.run(binding))
+ 
+         with PreparationSession(
+-            device=device, autotune=False, compile_workers=0
++            # prime=False: priming would run this call on the live state, and then it runs again below.
++            device=device, autotune=False, compile_workers=0, prime=False
+         ) as session:
+             guard = session.prepare(
+                 (decl.request(name="ml5_gdp_prefill", prepare_call=prepare_call),)
+@@ -786,6 +798,8 @@
+         cu_seqlens=cu_seqlens,
+         initial_state_indices=init_idx,
+         final_state_indices=final_idx,
++        checkpoint_state_indices=checkpoint_indices,
++        checkpoint_offsets=checkpoint_offsets,
+         num_seqs=num_seqs_t,
+         num_tokens=num_tokens_t,
+         output=out_c,
+@@ -846,7 +860,7 @@
+         }
+         self.vllm_config = vllm_config
+         self._checkpoint_alignment = gdp_prefill_checkpoint_alignment(
+-            vllm_config, self.prefills_in_cudnn
++            vllm_config, self.prefills_in_cudnn or _GDP_B12X_CHECKPOINT
+         )
+         self._checkpoint_exporter = MambaPrefillCheckpointExporter(
+             state_len=self.conv_kernel_size - 1
+@@ -1636,6 +1650,28 @@
+                     )
+                 return
+             if _GDP_B12X_PREFILL:
++                checkpoint_indices = checkpoint_offsets = None
++                checkpoint = metadata.checkpoint if self._exports_checkpoints else None
++                if self._exports_checkpoints:
++                    # One row per prefill, then the padding rows; offset 0 saves nothing.
++                    checkpoint_indices = torch.full_like(
++                        prefill_indices, NULL_BLOCK_ID, dtype=torch.int32
++                    )
++                    checkpoint_offsets = torch.zeros_like(checkpoint_indices)
++                    if checkpoint is not None:
++                        n = metadata.num_prefills
++                        offsets, lengths = checkpoint.offsets, checkpoint.query_lens
++                        # b12x drops an offset off its 16-token grid without a word.
++                        if (
++                            offsets is None
++                            or lengths is None
++                            or len(offsets) != checkpoint.state_indices.shape[0]
++                            or any(o % 16 or o > q for o, q in zip(offsets, lengths))
++                            or any(offsets[:-n])
++                        ):
++                            raise RuntimeError(f"GDP checkpoint rows do not fit: {offsets}, {lengths}, {n} prefills")
++                        checkpoint_indices[:n] = checkpoint.state_indices[-n:]
++                        checkpoint_offsets[:n] = checkpoint.checkpoint_offsets[-n:]
+                 _run_b12x_gdp_prefill(
+                     q[num_decode_tokens:],
+                     k[num_decode_tokens:],
+@@ -1650,7 +1686,17 @@
+                     prefill_has_state,
+                     prefill_starts,
+                     output[num_decode_tokens:],
++                    checkpoint_indices,
++                    checkpoint_offsets,
+                 )
++                if checkpoint is not None:
++                    # The recurrent state is saved by the kernel; this saves the convolution window.
++                    self._checkpoint_exporter.export(
++                        checkpoint,
++                        raw_qkv=conv_input,
++                        conv_state=conv_state,
++                        cu_seqlens=query_start_loc,
++                    )
+                 return
+             initial_state = ssm_state[prefill_indices]
+             initial_state[~prefill_has_state] = 0

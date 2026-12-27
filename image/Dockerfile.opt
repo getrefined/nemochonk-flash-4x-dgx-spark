@@ -3,7 +3,7 @@
 #
 #   docker build -f image/Dockerfile.opt --build-arg PATCHES="0005" -t spark-m5f:0005 image
 #
-# Python only, so it builds in seconds on each node; deploy/build-opt.sh does that.
+# Python only (0120 also compiles one small CUDA file), so it builds quickly on each node; deploy/build-opt.sh does that.
 #
 # B12X=<revision> first replaces FlashInfer's b12x package with the vendored copy in
 # image/flashinfer (see its README). Patches 0006 and 0011 need it. Nothing is downloaded.
@@ -23,6 +23,8 @@ RUN set -eu; test -n "$PATCHES"; \
     rm -rf /tmp/flashinfer; cd "$S"; \
     for n in $PATCHES; do p=$(ls /tmp/opt/$n-*.patch); echo "applying $p"; \
       patch -p1 --fuzz=0 --no-backup-if-mismatch < "$p"; done; \
+    mkdir -p /opt/spark-m5f; Z="$S/vllm/model_executor/layers/fused_moe/zero_skip.cu"; \
+    if [ -f "$Z" ]; then nvcc -O3 -arch=sm_121 -std=c++17 -shared -Xcompiler -fPIC -cudart shared "$Z" -o /opt/spark-m5f/libzskip.so; fi; \
     echo "$PATCHES" > /opt/spark-m5f/opt-patches; rm -rf /tmp/opt; \
     python3 -m compileall -q "$S/vllm/models/mistral" "$S/vllm/model_executor/layers" "$S/vllm/model_executor/kernels" "$S/vllm/v1/worker/gpu/spec_decode" \
       "$S/vllm/distributed"

@@ -1,0 +1,100 @@
+--- a/vllm/model_executor/kernels/linear/mxfp8/b12x.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/b12x.py
+@@ -39,7 +39,39 @@
+ _decode_from = {"bf16": 0, "mxfp8": 0}
+ 
+ 
+-def _build_decode_copy(weight: torch.Tensor) -> torch.nn.Module | None:
++# VLLM_ML5_DENSE_DECODE_CODES=<dir> takes integer codes made elsewhere (GPTQ) from <dir>/codes-rank<r>-of-<n>.safetensors
++# instead of rounding here. The file also says how many bits each layer has, in place of VLLM_ML5_DENSE_DECODE_BITS.
++_DECODE_CODES = os.environ.get("VLLM_ML5_DENSE_DECODE_CODES", "")
++_decode_kinds: dict[str, int] = {}
++
++
++def _decode_choice(layer: torch.nn.Module) -> tuple[int, dict | None]:
++    bits, codes = _DECODE_BITS, None
++    if _DECODE_CODES:  # a missing file or layer must stop the start, not fall back to plain rounding
++        import json
++
++        from safetensors import safe_open
++
++        from vllm.distributed import parallel_state
++
++        rank = parallel_state.get_tensor_model_parallel_rank()
++        world = parallel_state.get_tensor_model_parallel_world_size()
++        path = f"{_DECODE_CODES}/codes-rank{rank}-of-{world}.safetensors"
++        name = getattr(layer, "_ml5_name", "")
++        with safe_open(path, framework="pt") as f:
++            sizes = json.loads(f.metadata()["bits"])
++            if name not in sizes:
++                raise RuntimeError(f"no integer codes for layer {name!r} in {path}")
++            bits = int(sizes[name])
++            codes = {key: f.get_tensor(f"{name}.{key}") for key in ("q", "s", "z", "sum")}
++    kind = f"INT{bits} {'given codes' if codes else 'rounded here'}"
++    _decode_kinds[kind] = _decode_kinds.get(kind, 0) + 1
++    return bits, codes
++
++
++def _build_decode_copy(
++    weight: torch.Tensor, bits: int = _DECODE_BITS, codes: dict | None = None
++) -> torch.nn.Module | None:
+     import humming
+     from humming.layer import HummingLayerMethod
+     from humming.schema import HummingInputSchema, HummingWeightSchema
+@@ -49,14 +81,22 @@
+     group = next((g for g in (_DECODE_GROUP, 64, 32) if k % g == 0), None)
+     if w.ndim != 2 or group is None:
+         return None
+-    dtype = getattr(humming.dtypes, f"uint{_DECODE_BITS}")
++    dtype = getattr(humming.dtypes, f"uint{bits}")
+     q, scale, zero = humming.ops.quant_weight(
+         w, "bfloat16", str(dtype), group, True, False, True, False, True
+     )
+-    packed_zero = humming.ops.pack_weight(zero.transpose(-2, -1).contiguous(), _DECODE_BITS)
++    if codes is not None:
++        ends = torch.cat((w[0], w[-1])).cpu()
++        if not torch.equal(ends, codes["sum"]):
++            raise RuntimeError("integer codes belong to other weights")
++        given = [codes[a].to(b.device, b.dtype) for a, b in (("q", q), ("s", scale), ("z", zero))]
++        if [t.shape for t in given] != [t.shape for t in (q, scale, zero)]:
++            raise RuntimeError("integer codes have another layout")
++        q, scale, zero = (t.contiguous() for t in given)
++    packed_zero = humming.ops.pack_weight(zero.transpose(-2, -1).contiguous(), bits)
+     mod = torch.nn.Module()
+     for name, value in (
+-        ("weight", humming.ops.pack_weight(q, _DECODE_BITS)),
++        ("weight", humming.ops.pack_weight(q, bits)),
+         ("weight_scale", scale.to(torch.bfloat16)),
+         ("zero_point", packed_zero.transpose(-2, -1).contiguous()),
+     ):
+@@ -88,9 +128,9 @@
+     _decode_copies[1] += sum(p.numel() * p.element_size() for p in mod.parameters())
+     if _decode_copies[0] % 50 == 1:
+         print(
+-            f"INT{_DECODE_BITS} decode copies: {_decode_copies[0]} layers, "
++            f"INT{bits} decode copies: {_decode_copies[0]} layers, "
+             f"{_decode_copies[1] / 2**30:.2f} GiB, last {n} x {k}, "
+-            f"built from {_decode_from}",
++            f"built from {_decode_from}, {_decode_kinds}",
+             flush=True,
+         )
+     return mod
+@@ -217,7 +257,7 @@
+                     weight.float().unflatten(-1, (-1, MXFP8_BLOCK_SIZE))
+                     * torch.exp2(exponent).unsqueeze(-1)
+                 ).flatten(-2)
+-            object.__setattr__(layer, "_decode_copy", _build_decode_copy(source))
++            object.__setattr__(layer, "_decode_copy", _build_decode_copy(source, *_decode_choice(layer)))
+             del source
+         mxfp8 = _import_b12x_mxfp8()
+         assert mxfp8 is not None
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -776,6 +776,7 @@
+             parent, dot, leaf = name.rpartition(".")
+             shards = packed_modules_mapping.get(leaf, [leaf])
+             mxfp8_layers.update(f"{parent}{dot}{shard}" for shard in shards)
++            module._ml5_name = name
+             owner.update((f"{parent}{dot}{shard}", name) for shard in shards)
+             if (
+                 hasattr(root.get_submodule(parent), "wqkv_gate")
