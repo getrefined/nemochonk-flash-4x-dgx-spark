@@ -1,0 +1,119 @@
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -138,6 +138,104 @@
+             logits = tensor_model_parallel_gather(logits)
+         return logits
+ 
++    def _shortlist_head(
++        self,
++        lm_head: VocabParallelEmbedding,
++        flat: torch.Tensor,
++        weight: torch.Tensor,
++        out_dtype: torch.dtype,
++    ) -> torch.Tensor | None:
++        """Two-stage head for few rows: score this shard with an INT4 copy, then replace the best
++        VLLM_ML5_HEAD_SHORTLIST scores of each row by their exact BF16 values.
++
++        VLLM_ML5_HEAD_SHORTLIST_CHECK=1 also runs the exact head and logs the differences.
++        """
++        k = int(os.environ.get("VLLM_ML5_HEAD_SHORTLIST", "0"))
++        if k <= 0:
++            return None
++        from humming.layer import HummingLayerMethod
++
++        mod = getattr(lm_head, "_shortlist_mod", None)
++        if mod is None:
++            if torch.cuda.is_current_stream_capturing():
++                return None
++            import humming
++            from humming.schema import HummingInputSchema, HummingWeightSchema
++
++            w = weight.contiguous()
++            q, sc, zp = humming.ops.quant_weight(
++                w, "bfloat16", "uint4", 64, True, False, True, False, True
++            )
++            mod = torch.nn.Module()
++            packed_zp = humming.ops.pack_weight(zp.transpose(-2, -1).contiguous(), 4)
++            for name, value in (
++                ("weight", humming.ops.pack_weight(q, 4)),
++                ("weight_scale", sc.to(torch.bfloat16)),
++                ("zero_point", packed_zp.transpose(-2, -1).contiguous()),
++            ):
++                mod.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
++            del q, sc, zp
++            HummingLayerMethod.prepare_layer_meta(
++                mod,
++                shape_n=int(w.shape[0]),
++                shape_k=int(w.shape[1]),
++                weight_schema=HummingWeightSchema(
++                    b_dtype=humming.dtypes.uint4,
++                    bs_dtype=humming.dtypes.bfloat16,
++                    weight_scale_group_size=64,
++                    weight_scale_type="group",
++                    has_zero_point=True,
++                    is_fp_zero_point=False,
++                ),
++                input_schema=HummingInputSchema(
++                    a_dtype=humming.dtypes.bfloat16, input_quant_mode="none"
++                ),
++                torch_dtype=torch.bfloat16,
++            )
++            HummingLayerMethod.transform_humming_layer(mod, allow_inplace=True)
++            mod.locks = torch.zeros((4096,), dtype=torch.int32, device=w.device)
++            for m in range(1, 9):  # compile now: a graph capture must not
++                HummingLayerMethod.forward_layer(mod, flat[:1].repeat(m, 1).contiguous())
++            object.__setattr__(lm_head, "_shortlist_mod", mod)  # not a submodule: loaders must not see it
++            if os.environ.get("VLLM_ML5_HEAD_SHORTLIST_CHECK", "0") == "1":
++                self._start_shortlist_check(mod, w.device)
++            logger.info("Two-stage lm_head: INT4 shortlist, best %d of each row rescored exactly.", k)
++        if flat.shape[0] > 8:  # built above on any first call; warm-up may see few rows only while capturing
++            return None
++        scores = HummingLayerMethod.forward_layer(mod, flat.contiguous()).float()
++        idx = scores.topk(k, dim=-1, sorted=False).indices
++        exact = torch.bmm(weight[idx].float(), flat.float().unsqueeze(-1)).squeeze(-1)
++        stats = getattr(mod, "check_stats", None)
++        raw = scores.clone() if stats is not None else None
++        scores.scatter_(1, idx, exact)
++        if stats is not None:
++            full = torch.mm(flat, weight.t(), out_dtype=torch.float32)
++            moved = (full.softmax(-1) - scores.softmax(-1)).abs().sum(-1) / 2
++            stats[0] += flat.shape[0]
++            stats[1] += (full.argmax(-1) != scores.argmax(-1)).sum()
++            stats[2] += moved.sum()
++            stats[3] = torch.maximum(stats[3], moved.max())
++            stats[4] = torch.maximum(stats[4], (raw - full).abs().max())
++        return scores.to(out_dtype)
++
++    @staticmethod
++    def _start_shortlist_check(mod: torch.nn.Module, device: torch.device) -> None:
++        import threading
++        import time
++
++        mod.check_stats = torch.zeros(5, dtype=torch.float64, device=device)
++
++        def report() -> None:
++            while True:
++                time.sleep(20)
++                n, top, moved, worst, err = mod.check_stats.tolist()
++                logger.info(
++                    "SHORTLIST rows=%d other_top=%d moved_mean=%.2e moved_max=%.2e int4_err=%.2f",
++                    n, top, moved / max(n, 1), worst, err,
++                )
++
++        threading.Thread(target=report, daemon=True).start()
++
+     def _try_bf12_head(
+         self,
+         lm_head: VocabParallelEmbedding,
+@@ -183,6 +281,11 @@
+                 k,
+                 int(bf12_w.csr_col_val.numel()),
+             )
++        short = self._shortlist_head(lm_head, flat, weight, out_dtype)
++        if short is not None:
++            if embedding_bias is not None:
++                short = short + embedding_bias.to(out_dtype)
++            return short.reshape(*hidden_states.shape[:-1], -1)
+         from b12x.gemm import bf12_csr_gemv as bf12
+ 
+         compiled_dtypes = getattr(lm_head, "_bf12_compiled_dtypes", None)

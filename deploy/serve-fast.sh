@@ -1,7 +1,8 @@
 #!/bin/bash
-# Start the gated spark-m5f:ring-s8 production configuration across all four DGX Sparks
+# Start the gated spark-m5f:ring-s10 production configuration across all four DGX Sparks
 # (b12x 84fa0d61, sharded 8-bit stack, bit-exact BF12+CSR target lm_head, b12x W4A8 MoE,
 # b12x SM121 CuTe-DSL GDP prefill, fused Triton GDP decode, shared-expert overlap,
+# two-stage lm_head and 6-bit copies of the dense layers for small steps,
 # 16K batched tokens, 16 GiB KV cache, MTP-2 block/probabilistic with hybrid 2-bit/NVFP4 draft head).
 #
 #   deploy/serve-fast.sh [start|stop|status]
@@ -13,7 +14,7 @@ case "${1:-start}" in
   *) echo "usage: serve-fast.sh [start|stop|status]"; exit 2 ;;
 esac
 
-export IMAGE=${IMAGE:-spark-m5f:ring-s8}
+export IMAGE=${IMAGE:-spark-m5f:ring-s10}
 export MAX_MODEL_LEN=${MAX_MODEL_LEN:-1048576}
 export KV_GIB=${KV_GIB:-16}
 export MAX_SEQS=${MAX_SEQS:-16}
@@ -31,6 +32,9 @@ FAST_ENV+=" -e VLLM_ML5_LM_HEAD_BF12=1 -e VLLM_ML5_OVERLAP_SHARED_EXPERTS=1"
 FAST_ENV+=" -e VLLM_ML5_MTP_DRAFT_LMHEAD_BITS=2 -e VLLM_ML5_MTP_DRAFT_LMHEAD_MAX_M=2"
 FAST_ENV+=" -e VLLM_ML5_SPARSE_MQA_WARMUP=1 -e VLLM_ML5_SKIP_PLAIN_CHAT_GRAMMAR=1"
 FAST_ENV+=" -e NCCL_PROTO=^LL128 -e NCCL_BUFFSIZE=2097152 -e OMP_NUM_THREADS=1 -e MALLOC_ARENA_MAX=2 -e CUDA_DEVICE_MAX_CONNECTIONS=32"
+# 0117 and 0118; HEAD_SHORTLIST=0 or DECODE_BITS=0 switches one off (both 0 is the ring-s8 configuration).
+FAST_ENV+=" -e VLLM_ML5_HEAD_SHORTLIST=${HEAD_SHORTLIST:-128}"
+FAST_ENV+=" -e VLLM_ML5_DENSE_DECODE_BITS=${DECODE_BITS:-6} -e VLLM_ML5_DENSE_DECODE_GROUP=${DECODE_GROUP:-128} -e VLLM_ML5_DENSE_DECODE_MAX_M=${DECODE_MAX_M:-48}"
 export EXTRA_ENV="$FAST_ENV ${EXTRA_ENV:-}"
 
 "$HERE/serve.sh" start

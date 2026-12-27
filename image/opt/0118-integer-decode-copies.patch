@@ -1,0 +1,205 @@
+--- a/vllm/model_executor/kernels/linear/mxfp8/b12x.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/b12x.py
+@@ -29,6 +29,73 @@
+ from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
+ 
+ 
++# VLLM_ML5_DENSE_DECODE_BITS=5|6 keeps an integer copy of every b12x MXFP8 dense layer (asymmetric, one scale and
++# zero point per 128 weights, activations left in BF16) and uses it for steps of at most
++# VLLM_ML5_DENSE_DECODE_MAX_M rows (default 8). Prefill keeps the MXFP8 weights.
++_DECODE_BITS = int(os.environ.get("VLLM_ML5_DENSE_DECODE_BITS", "0"))
++_DECODE_MAX_M = int(os.environ.get("VLLM_ML5_DENSE_DECODE_MAX_M", "8"))
++_DECODE_GROUP = int(os.environ.get("VLLM_ML5_DENSE_DECODE_GROUP", "128"))
++_decode_copies = [0, 0]
++_decode_from = {"bf16": 0, "mxfp8": 0}
++
++
++def _build_decode_copy(weight: torch.Tensor) -> torch.nn.Module | None:
++    import humming
++    from humming.layer import HummingLayerMethod
++    from humming.schema import HummingInputSchema, HummingWeightSchema
++
++    w = weight.to("cuda", torch.bfloat16).contiguous()
++    n, k = int(w.shape[0]), int(w.shape[1])
++    group = next((g for g in (_DECODE_GROUP, 64, 32) if k % g == 0), None)
++    if w.ndim != 2 or group is None:
++        return None
++    dtype = getattr(humming.dtypes, f"uint{_DECODE_BITS}")
++    q, scale, zero = humming.ops.quant_weight(
++        w, "bfloat16", str(dtype), group, True, False, True, False, True
++    )
++    packed_zero = humming.ops.pack_weight(zero.transpose(-2, -1).contiguous(), _DECODE_BITS)
++    mod = torch.nn.Module()
++    for name, value in (
++        ("weight", humming.ops.pack_weight(q, _DECODE_BITS)),
++        ("weight_scale", scale.to(torch.bfloat16)),
++        ("zero_point", packed_zero.transpose(-2, -1).contiguous()),
++    ):
++        mod.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
++    del q, scale, zero
++    HummingLayerMethod.prepare_layer_meta(
++        mod,
++        shape_n=n,
++        shape_k=k,
++        weight_schema=HummingWeightSchema(
++            b_dtype=dtype,
++            bs_dtype=humming.dtypes.bfloat16,
++            weight_scale_group_size=group,
++            weight_scale_type="group",
++            has_zero_point=True,
++            is_fp_zero_point=False,
++        ),
++        input_schema=HummingInputSchema(
++            a_dtype=humming.dtypes.bfloat16, input_quant_mode="none"
++        ),
++        torch_dtype=torch.bfloat16,
++    )
++    HummingLayerMethod.transform_humming_layer(mod, allow_inplace=True)
++    mod.locks = torch.zeros((4096,), dtype=torch.int32, device=w.device)
++    probe = torch.zeros((_DECODE_MAX_M, k), dtype=torch.bfloat16, device=w.device)
++    for m in range(1, _DECODE_MAX_M + 1):  # compile now: a graph capture must not
++        HummingLayerMethod.forward_layer(mod, probe[:m])
++    _decode_copies[0] += 1
++    _decode_copies[1] += sum(p.numel() * p.element_size() for p in mod.parameters())
++    if _decode_copies[0] % 50 == 1:
++        print(
++            f"INT{_DECODE_BITS} decode copies: {_decode_copies[0]} layers, "
++            f"{_decode_copies[1] / 2**30:.2f} GiB, last {n} x {k}, "
++            f"built from {_decode_from}",
++            flush=True,
++        )
++    return mod
++
++
+ def _apply_b12x_mxfp8_packed_linear(
+     layer: torch.nn.Module,
+     x: torch.Tensor,
+@@ -39,6 +106,19 @@
+     input_2d = x.reshape(-1, x.shape[-1]).contiguous()
+     output_shape = [*x.shape[:-1], int(packed_weight.out_features)]
+ 
++    copy = getattr(layer, "_decode_copy", None)
++    if (
++        copy is not None
++        and input_2d.dtype == torch.bfloat16
++        and 0 < input_2d.shape[0] <= _DECODE_MAX_M
++    ):
++        from humming.layer import HummingLayerMethod
++
++        output = HummingLayerMethod.forward_layer(copy, input_2d)
++        if bias is not None:
++            output = output + bias
++        return output.view(*output_shape)
++
+     cudnn_scale = getattr(layer, "_cudnn_mxfp8_weight_scale", None)
+     if (
+         _CUDNN_PREFILL_M > 0
+@@ -122,9 +202,25 @@
+             f"b12x MXFP8 weight_scale must be 2D, got {weight_scale.ndim}D"
+         )
+ 
++        scale_k = in_features // MXFP8_BLOCK_SIZE
++        if _DECODE_BITS:
++            source = getattr(layer, "decode_source", None)
++            if source is not None:
++                source = source.data
++                del layer.decode_source
++                if bool(source.isnan().any()):
++                    source = None
++            _decode_from["mxfp8" if source is None else "bf16"] += 1
++            if source is None:  # no BF16 original: from the MXFP8 values, which adds their rounding
++                exponent = weight_scale[:out_features, :scale_k].view(torch.uint8).float() - 127
++                source = (
++                    weight.float().unflatten(-1, (-1, MXFP8_BLOCK_SIZE))
++                    * torch.exp2(exponent).unsqueeze(-1)
++                ).flatten(-2)
++            object.__setattr__(layer, "_decode_copy", _build_decode_copy(source))
++            del source
+         mxfp8 = _import_b12x_mxfp8()
+         assert mxfp8 is not None
+-        scale_k = in_features // MXFP8_BLOCK_SIZE
+         packed_weight = mxfp8.pack_weight(
+             weight[:out_features, :in_features].detach(),
+             weight_scale[:out_features, :scale_k].detach(),
+--- a/vllm/models/mistral/mistral_large5/quant_config.py
++++ b/vllm/models/mistral/mistral_large5/quant_config.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Quantization config for Mistral Large 5."""
+ 
++import os
+ from typing import Any
+ 
+ import torch
+@@ -17,6 +18,36 @@
+ from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+ 
+ 
++# With VLLM_ML5_DENSE_DECODE_BITS every MXFP8 linear also loads its BF16 original into a temporary parameter, sharded
++# like the weight, from which the b12x kernel builds the integer decode copy. NaN marks "nothing was loaded".
++_DECODE_SOURCE = bool(int(os.environ.get("VLLM_ML5_DENSE_DECODE_BITS", "0"))) and (
++    os.environ.get("VLLM_ML5_DENSE_DECODE_FROM", "bf16") == "bf16"
++)
++
++
++def _with_decode_source(method):
++    from vllm.model_executor.layers.quantization.modelopt import ModelWeightParameter
++
++    create = method.create_weights
++
++    def create_weights(layer, *args, **kwargs):
++        create(layer, *args, **kwargs)
++        method.wkey.register_params(
++            layer,
++            "decode_source",
++            tuple(layer.weight.shape),
++            torch.bfloat16,
++            ModelWeightParameter,
++            kwargs.get("weight_loader"),
++            input_dim=1,
++            output_dim=0,
++        )
++        layer.decode_source.data.fill_(float("nan"))
++
++    method.create_weights = create_weights
++    return method
++
++
+ class MistralLarge5QuantConfig(QuantizationConfig):
+     """Packed MXFP4 routed experts, with the other linears in MXFP8 or BF16.
+ 
+@@ -54,6 +85,7 @@
+             return Mxfp4MoEMethod(layer.moe_config)
+         if isinstance(layer, LinearBase):
+             if self.mxfp8_linears:
+-                return build_linear_method(self, "MXFP8", prefix)
++                method = build_linear_method(self, "MXFP8", prefix)
++                return _with_decode_source(method) if _DECODE_SOURCE else method
+             return UnquantizedLinearMethod()
+         return None
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -769,12 +769,14 @@
+     """Map checkpoint names and quantize the weights of MXFP8 layers, which are
+     stored in BF16 next to their `qscale_weight`."""
+     mxfp8_layers: set[str] = set()
++    owner: dict[str, str] = {}  # checkpoint layer -> the module that holds it
+     gdp_layers: set[str] = set()  # MXFP8 layers of which no checkpoint has scales
+     for name, module in root.named_modules():
+         if isinstance(module, LinearBase) and module.weight.dtype == MXFP8_VALUE_DTYPE:
+             parent, dot, leaf = name.rpartition(".")
+             shards = packed_modules_mapping.get(leaf, [leaf])
+             mxfp8_layers.update(f"{parent}{dot}{shard}" for shard in shards)
++            owner.update((f"{parent}{dot}{shard}", name) for shard in shards)
+             if (
+                 hasattr(root.get_submodule(parent), "wqkv_gate")
+                 or leaf in _LATENT_PROJECTIONS
+@@ -794,6 +796,8 @@
+             qweight, qscale = _synthesize_mxfp8(tensor)
+             yield f"{layer}.weight", qweight
+             yield f"{layer}.weight_scale", qscale
++            if hasattr(root.get_submodule(owner[layer]), "decode_source"):
++                yield f"{layer}.decode_source", tensor
+         elif layer not in pending:
+             # The loader may reuse the tensor's memory once it yields the next one.
+             pending[layer] = {leaf: tensor.detach().to("cpu", copy=True)}

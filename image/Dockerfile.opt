@@ -24,5 +24,5 @@ RUN set -eu; test -n "$PATCHES"; \
     for n in $PATCHES; do p=$(ls /tmp/opt/$n-*.patch); echo "applying $p"; \
       patch -p1 --fuzz=0 --no-backup-if-mismatch < "$p"; done; \
     echo "$PATCHES" > /opt/spark-m5f/opt-patches; rm -rf /tmp/opt; \
-    python3 -m compileall -q "$S/vllm/models/mistral" "$S/vllm/model_executor/layers" "$S/vllm/v1/worker/gpu/spec_decode" \
+    python3 -m compileall -q "$S/vllm/models/mistral" "$S/vllm/model_executor/layers" "$S/vllm/model_executor/kernels" "$S/vllm/v1/worker/gpu/spec_decode" \
       "$S/vllm/distributed"
