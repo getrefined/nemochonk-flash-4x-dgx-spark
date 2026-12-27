@@ -14,23 +14,25 @@ ring with no switch, or through a switch.**
 | `s8`: + `b12x 84fa0d61` W4A8 MoE & CuTe-DSL GDP prefill, lossless BF12 `lm_head`, shared-expert overlap, 16K chunks, `block`/`probabilistic` MTP-2 | capped | 53.6 | 122 | 248 | 2,753 | +0.49% / +0.25% |
 | `s8` through a switch | uncapped | 54 to 56 | 116 to 129 | 237 to 247 | 2,826 | same weights / +0.26% |
 | `s10`: + 6-bit copies of the dense layers for decoding, two-stage `lm_head`, through a switch | uncapped | 66 | 130 to 139 | 249 to 255 | 2,827 | +0.48% / +0.25% |
-| `s11` without the extra download: + zero-skipping experts, prompts read in one pass | uncapped | 72 | 143 to 153 | 220 to 222 | 2,684 | not run / +0.28% |
-| **`s11` with [the GPTQ codes](#the-integer-codes) (the default image)** | uncapped | **79 to 84** | **146 to 160** | **225 to 228** | **2,646 to 2,719** | **+0.35% / +0.33%** |
+| **`s12`: + zero-skipping experts, prompts read in one pass, one read for each expert (the default)** | uncapped | **75** | **152 to 162** | **276 to 288** | **2,696** | **+0.53% / +0.26%** |
+| `s12` with [GPTQ codes](#the-integer-codes), not published yet | uncapped | 80 to 84 | 157 to 165 | 279 to 299 | 2,677 to 2,707 | +0.50% / +0.32% |
 
-All at temperature 0, except that the `s11` ranges cover temperatures 0 and 1. "Capped" is a 2,200 MHz limit on the GPU clock that these Sparks ran with
+All at temperature 0, except that the `s12` ranges cover temperatures 0 and 1. "Capped" is a 2,200 MHz limit on the GPU clock that these Sparks ran with
 for cooling; uncapped they hold 2,400 to 2,500 MHz under load. The cap came off and the switch
 went in between the two `s8` rows, so their difference is not the clock alone. Ranges are over
-repeated runs; the 120K figures are single runs. `s10` and `s11` have not been measured on a ring.
+repeated runs; the 120K figures are single runs. `s10` and later have not been measured on a ring.
 
-**`s11` suits one to four users.** With 16 at once `s10` is about 10% faster, and it reads prompts 4 to 6%
-faster: `IMAGE=spark-m5f:s10 deploy/serve-fast.sh`.
+`s12` reads long prompts 4 to 6% slower than `s10` and is faster with 1, 4 and 16 users.
 
 Tokens a second in total; prefill in tokens a second. The perplexity change is against the
 full-precision reference, on the prefill path and on the decode path, each with a 95%
 interval inside +1%. Tool calling (128 of 130 cases against 128 on `s8`) and coding (119 to 120 of 120
-tasks, run in a sandbox) show no significant change. Retrieval of five facts is 5 of 5 from 8K to 1M tokens (`s11`: at 30K and 120K). Start to ready takes about
-230–240 s (260–285 s on `s10` and `s11`). Every row but the first was measured with kernel 7.0.0-1027 and driver 580.196.07; that
+tasks, run in a sandbox) show no significant change. Retrieval of five facts is 5 of 5 from 8K to 1M tokens (`s12`: at 30K and 120K). Start to ready takes about
+230–240 s (260–285 s from `s10` on). Every row but the first was measured with kernel 7.0.0-1027 and driver 580.196.07; that
 host update added 4 to 6% by itself.
+
+**Correction, 2026-12-27:** for a few hours the `s11` rows here gave prefill-path figures (+0.34 to +0.37%) that were
+decode-path scores with one request at a time. The prefill path had not been scored for `s11`; the `s12` figures above are from that test.
 
 Every lossy step is scored by the accuracy gate in `tools/gate` before it is kept. Settings
 that failed it, or gained nothing, are written up too: 4-bit dense layers, 8-bit expert
@@ -72,11 +74,12 @@ Total output tokens per second at temperature 0. Each gain is for one user, agai
 | Two-stage `lm_head` | 57 to 59 | about +4% | 122 to 135 | 237 to 241 | | +0.49% / +0.22% |
 | 6-bit copies of the dense layers, for steps of up to 8 rows | 65 to 66 | about +13% | 126 to 130 | 237 to 238 | | +0.48% / +0.25% |
 | The same copies for steps of up to 48 rows (`s10`) | 66 | 0% | 130 to 139 | 249 to 255 | 2,827 | +0.48% / +0.27% |
-| GPTQ copies instead: 5 bits, 4 for the linear-attention input | 71 to 73 | about +9% | 142 to 147 | 251 to 260 | 2,840 | +0.34% / +0.26% |
-| Zero-skipping in the experts' second matrix | 82 to 83 | about +15% | 151 to 157 | 223 to 231 | 2,658 | +0.37% / +0.36% |
-| Prompts read in one pass, FP32 sums (`s11`) | 79 to 84 | 0% | 146 to 160 | 225 to 228 | 2,646 to 2,719 | +0.35% / +0.33% |
+| GPTQ copies instead: 5 bits, 4 for the linear-attention input | 71 to 73 | about +9% | 142 to 147 | 251 to 260 | 2,840 | not run / +0.26% |
+| Zero-skipping in the experts' second matrix | 82 to 83 | about +15% | 151 to 157 | 223 to 231 | 2,658 | not run / +0.36% |
+| Prompts read in one pass, FP32 sums (`s11`) | 79 to 84 | 0% | 146 to 160 | 225 to 228 | 2,646 to 2,719 | not run / +0.33% |
+| One read for each expert that several rows share (`s12` with the codes) | 80 to 84 | about +1% | 157 to 165 | 279 to 299 | 2,677 to 2,707 | +0.50% / +0.32% |
 
-**From 25 to about 80 tok/s for one user, 3.2 times as fast.** The last step is for follow-up turns: the first
+**From 25 to 75 tok/s for one user, 3 times as fast, and about 83 with the GPTQ codes.** Reading prompts in one pass is for follow-up turns: the first
 token after 1,500 new tokens comes in 0.95 s instead of 1.28 s. Perplexity changes are on the prefill path, then the decode path,
 against the weights as shipped; blank means that step was not scored on its own.
 
@@ -89,7 +92,7 @@ against the weights as shipped; blank means that step was not scored on its own.
 
 | Change | Result |
 |---|---|
-| Linear attention in 4-bit MXFP4, prompts included | Failed the accuracy check: +2.00% / +0.97%. `s11` uses 4 bits only for its input projection, only while decoding, and with GPTQ |
+| Linear attention in 4-bit MXFP4, prompts included | Failed the accuracy check: +2.00% / +0.97%. The GPTQ codes use 4 bits only for its input projection, only while decoding, and with GPTQ |
 | All decode copies in 4-bit GPTQ | Failed: +1.38% |
 | Everything in 4-bit MXFP4 | 61.5 tok/s at the time, but +3.28% / +1.86% |
 | Latent projections in 4-bit | Within the limit, but no faster |
@@ -107,16 +110,15 @@ Details are in the [research notes](docs/research/).
 
 ## The integer codes
 
-`s11` is fastest with 4-bit and 5-bit GPTQ copies of the dense layers, one file of 3.9 GB for each Spark.
-They will be on Hugging Face as `therefineryjsy/NemoChonk-Flash-422B-A24B-Decode-Codes-4x-DGX-Spark`
-(**upload coming shortly**). Put each Spark's `codes-rank<r>-of-4.safetensors` in the same directory path on
-every Spark, in the order of your site file, then:
+The dense layers' decode copies are rounded to 6 bits at start-up, with nothing to download. That is the default.
+
+4-bit and 5-bit GPTQ copies are about 10% faster for one user. **They are not published yet.** With one file of 3.9 GB
+for each Spark, `codes-rank<r>-of-4.safetensors`, in the same directory path on every Spark:
 
 ```bash
 DECODE_CODES=/home/you/m5f/codes deploy/serve-fast.sh start
 ```
 
-Without `DECODE_CODES` the copies are rounded to 6 bits at start-up, with nothing to download.
 `image/opt/README.md` has the build command for the image.
 
 ## Using a switch
@@ -174,4 +176,4 @@ It stands on other people's work, listed in `NOTICE`: the four-Spark vLLM recipe
 `christopherowen/spark-ds41f`, the b12x kernels from `local-inference-lab/flashinfer`, and
 pull requests to vLLM and to Mistral's fork. What is ours: the ring and repeatability fixes
 (0101 to 0103), the latent-projection patches (0106, 0107), two fixes for 4-bit dense layers
-(0108, 0109), the two-stage head and the integer decode copies (0117, 0118), given codes, zero-skipping and in-pass state (0119 to 0121), the accuracy gate and the measurements.
+(0108, 0109), the two-stage head and the integer decode copies (0117, 0118), given codes, zero-skipping, in-pass state and shared expert reads (0119 to 0122), the accuracy gate and the measurements.

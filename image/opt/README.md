@@ -40,9 +40,12 @@ Face (revision `179060d3`, Apache-2.0), which keeps the numbering.
 | 0119 | Ours: the integer copies of 0118 can come from files instead of being rounded at start-up: `<dir>/codes-rank<r>-of-<n>.safetensors`, with the bits of each layer in the metadata. Made with GPTQ, 5 bits (4 for the linear-attention input projection). A missing file, a missing layer or codes made from other weights stop the start | `VLLM_ML5_DENSE_DECODE_CODES=<dir>`, with `VLLM_ML5_DENSE_DECODE_GROUP=64` | yes, in decode only; scored as part of `s11` |
 | 0120 | Ours: zero-skipping for the second matrix of the routed experts. The matrix is rewritten in place in column order, and steps of up to `ROWS` rows read only the columns whose activation is not zero (about 77% are zero). Larger steps rebuild one layer at a time in a scratch buffer and use the b12x kernel, about 0.2 s for each prompt pass. Compiles `zero_skip.cu` with the image. The column-order idea comes from Basalt | `VLLM_ML5_ZERO_SKIP_ROWS=48` | no: only products with zero are skipped. Rounding order differs |
 | 0121 | Ours: the b12x linear-attention prefill saves its state for the prefix cache inside the pass, so the end of a prompt no longer needs a second pass | `VLLM_ML5_GDP_B12X_CHECKPOINT=1`, with `VLLM_ML5_GDP_B12X_PREFILL=1` | no |
+| 0122 | Ours, on top of 0120: in steps of up to 48 rows, rows that picked the same expert share one read of its first matrix, and from 32 rows also of the second. Replaces b12x's small-step kernel for the first matrix | on with `VLLM_ML5_ZERO_SKIP_ROWS` | no. 16 users about +25%, one user unchanged |
 
 Build `s8` with the vendored `b12x` at `84fa0d61`: `B12X=84fa0d61 deploy/build-opt.sh "0102 0004 0005 0006 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204 0106 0107 0108 0109 0110 0111 0112 0113 0114 0115 0116" spark-m5f:s8`.
 
 Build `s10` with the same list plus `0117 0118`, tagged `spark-m5f:s10`.
 
-Build `s11` (the default of `deploy/serve-fast.sh`) with the `s10` list plus `0119 0120 0121`, tagged `spark-m5f:s11`.
+Build `s11` with the `s10` list plus `0119 0120 0121`, tagged `spark-m5f:s11`.
+
+Build `s12` (the default of `deploy/serve-fast.sh`) with the `s11` list plus `0122`, tagged `spark-m5f:s12`.
