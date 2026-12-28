@@ -1,0 +1,54 @@
+# Ours. Fixes wrong words inside tool calls (and any other constrained output) with speculative decoding.
+# llguidance before 1.10.0 keeps its token mask cache across a rollback (guidance-ai/llguidance#389, fixed in
+# 1.10.0 by #390); vLLM requires <1.8.0. To build the masks of a step, vLLM feeds the draft tokens to the live
+# matcher and rolls them back, so a later mask can belong to an undone state. Seen here: the closing `",` of a
+# list item forbidden, and `',` or `\",` written instead.
+# What it does: drafts are fed to a copy of the matcher, which is then dropped. No switch.
+--- a/vllm/v1/structured_output/__init__.py
++++ b/vllm/v1/structured_output/__init__.py
+@@ -448,6 +448,10 @@
+                     else req_tokens
+                 )
+ 
++                forked = bool(unpadded_tokens) and hasattr(grammar, "fork")
++                if forked:
++                    grammar = grammar.fork()
++
+                 state_advancements = 0
+                 padding_or_grammar_invalid = False
+                 for i, token in enumerate(tokens_to_mask):
+@@ -470,7 +474,7 @@
+                         else:
+                             padding_or_grammar_invalid = True
+ 
+-                if state_advancements > 0:
++                if state_advancements > 0 and not forked:
+                     grammar.rollback(state_advancements)
+ 
+         bitmask_tensor = self._grammar_bitmask
+--- a/vllm/v1/structured_output/backend_guidance.py
++++ b/vllm/v1/structured_output/backend_guidance.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import copy
++import dataclasses
+ import json
+ import os
+ from dataclasses import dataclass
+@@ -311,6 +312,15 @@
+             self.rollback_lag = 0
+             self.check_error()
+ 
++    def fork(self) -> "GuidanceGrammar":
++        """An independent copy to try draft tokens on.
++
++        llguidance before 1.10.0 keeps its token mask cache across a rollback
++        (guidance-ai/llguidance#389), so a mask filled after one can belong to
++        an undone state. A copy that is thrown away needs no rollback.
++        """
++        return dataclasses.replace(self, ll_matcher=self.ll_matcher.deep_copy())
++
+     def fill_bitmask(self, bitmask: torch.Tensor, idx: int) -> None:
+         # this will automatically return [EOS] mask if the matcher is stopped
+         # or otherwise in an error state

@@ -6,6 +6,14 @@ NVIDIA DGX Sparks.
 **Status (2026-12-27): it runs, with the full 1M-token context, on four Sparks cabled in a
 ring with no switch, or through a switch.**
 
+**Fix, 2026-12-28: rebuild to `s12.1` if you use tool calls or a fixed output format.** Earlier versions could write
+a wrong character inside a tool call, such as `',` where only `",` was possible, and sometimes went on into nonsense.
+The cause is a bug in `llguidance` before 1.10.0 ([#389](https://github.com/guidance-ai/llguidance/issues/389)):
+after vLLM undid a rejected draft token, the next token could be held to the rules of the undone position. Patch `0124` tries
+drafts on a copy instead. With the `s12` settings a test request went wrong at 4 of 60 list items without the patch, and at 0 of 300 on `s12.1`.
+Plain chat without tools was not affected. Seen on `s12`; the older versions use the same vLLM, so treat them as affected.
+The build line is in [image/opt](image/opt/README.md). The speeds and accuracy below were measured on `s12`; the patch does not touch the model's calculations.
+
 | Version | GPU clock | 1 user | 4 users | 16 users | Prefill at 120K | Perplexity change |
 |---|---|---|---|---|---|---|
 | Mistral's weights as shipped, 3 draft tokens (before the host update below) | capped | 25.0 | 73.6 | 181 | | reference |
@@ -176,4 +184,4 @@ It stands on other people's work, listed in `NOTICE`: the four-Spark vLLM recipe
 `christopherowen/spark-ds41f`, the b12x kernels from `local-inference-lab/flashinfer`, and
 pull requests to vLLM and to Mistral's fork. What is ours: the ring and repeatability fixes
 (0101 to 0103), the latent-projection patches (0106, 0107), two fixes for 4-bit dense layers
-(0108, 0109), the two-stage head and the integer decode copies (0117, 0118), given codes, zero-skipping, in-pass state and shared expert reads (0119 to 0122), the accuracy gate and the measurements.
+(0108, 0109), the two-stage head and the integer decode copies (0117, 0118), given codes, zero-skipping, in-pass state and shared expert reads (0119 to 0122), the tool call fix (0124), the accuracy gate and the measurements.
