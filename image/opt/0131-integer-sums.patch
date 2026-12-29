@@ -1,0 +1,81 @@
+# Ours, on top of 0127: the zero-skipping experts add their outputs as 64-bit integers. Integers give the same sum in every order, so the
+# result repeats without storing every piece first (0127), which made steps with many users slower. No switch.
+--- a/vllm/model_executor/layers/fused_moe/zero_skip.cu
++++ b/vllm/model_executor/layers/fused_moe/zero_skip.cu
+@@ -23,6 +23,9 @@
+     uint32_t p=__byte_perm(lo,hi,0x5140u),q=__byte_perm(lo,hi,0x7362u); a=__uint_as_float(p<<16); b=__uint_as_float(p&0xFFFF0000u); c=__uint_as_float(q<<16); d=__uint_as_float(q&0xFFFF0000u); }
+ __device__ __forceinline__ uint32_t bf2(float lo,float hi){ uint32_t r; asm("cvt.rn.satfinite.bf16x2.f32 %0, %1, %2;":"=r"(r):"f"(hi),"f"(lo)); return r; }
+ __device__ __forceinline__ float relu2(float x,float s,float is){ if(!(x>0.f)) return 0.f; float c=__uint_as_float(bf2(s*tanhf(x*is),0.f)<<16); return __half2float(__float2half_rn(c*c)); }
++// Blocks finish in any order. Integers add up to the same sum in every order, floats do not: so sums are 64-bit integers in units of 2^-32
++// (range +-2^31, far beyond any output; the step is far below what BF16 keeps).
++__device__ __forceinline__ void fixed_add(float* sum,size_t i,float v){ atomicAdd((unsigned long long*)sum+i,(unsigned long long)llrintf(v*0x1p32f)); }
+ template<class ID,int NW,int U,int P> __global__ void sparse(const float* inter,const uint8_t* W,const uint8_t* Z,const ID* ids,const float* rw,float* out,int topk,int E,float s,float is){
+     constexpr int GP=G/P,NP=GP*32; __shared__ float act[NP]; __shared__ uint32_t mask[GP]; __shared__ int pre[GP+1]; __shared__ uint16_t list[NP]; __shared__ __align__(16) uint32_t sc[GP][TR/4]; __shared__ float red[NW][TR];
+     const int b=blockIdx.x,part=b%P,tile=(b/P)%NT,r=b/(P*NT),t=threadIdx.x,w=t>>5,l=t&31,c0=part*NP; const long long id=ids[r]; if(id<0||id>=E) return;
+@@ -41,7 +44,7 @@
+             for(int j=0;j<4;j++){ acc[j]+=a[j]*(x*__uint_as_float((s0>>(8*j)&0xFFu)<<23)); acc[4+j]+=a[4+j]*(x*__uint_as_float((s1>>(8*j)&0xFFu)<<23)); } } }
+     #pragma unroll
+     for(int j=0;j<8;j++) red[w][l*8+j]=acc[j];
+-    __syncthreads(); if(T) for(int i=t;i<TR;i+=NW*32){ float p=0; for(int k=0;k<NW;k++) p+=red[k][i]; out[(size_t(r)*P+part)*K+tile*TR+i]=p*rw[r]; }
++    __syncthreads(); if(T) for(int i=t;i<TR;i+=NW*32){ float p=0; for(int k=0;k<NW;k++) p+=red[k][i]; fixed_add(out,size_t(r/topk)*K+tile*TR+i,p*rw[r]); }
+ }
+ // ---- one read per expert: rows that picked the same expert share it. A slot = one expert and up to MR rows; `group` fills the slots on the GPU.
+ constexpr int MR=4,KT1=K/128,NT1=N/256; constexpr size_t W1B=size_t(NT1)*KT1*16384,S1B=size_t(NT1)*KT1*1024; struct Slot{ int id,n,r[MR]; };
+@@ -81,7 +84,7 @@
+     __shared__ __align__(16) float sx[MR][K/P]; const int b=blockIdx.x; const Slot q=slots[b/(NT1*P)]; if(!q.n) return; const int nt=(b/P)%NT1,part=b%P;
+     if(q.n==1) first<1,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx); else if(q.n==2) first<2,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx); else if(q.n==3) first<3,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx); else first<4,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx);
+ }
+-template<int M,int NW,int U,int NP,int P> __device__ __forceinline__ void second(const Slot& q,const uint8_t* C,int T,const float (*act)[NP],const uint16_t* list,const uint32_t (*sc)[TR/4],float (*red)[MR][TR],const float* rw,float* out,int part,int tile){
++template<int M,int NW,int U,int NP,int P> __device__ __forceinline__ void second(const Slot& q,const uint8_t* C,int T,const float (*act)[NP],const uint16_t* list,const uint32_t (*sc)[TR/4],float (*red)[MR][TR],const float* rw,float* out,int topk,int tile){
+     const int t=threadIdx.x,w=t>>5,l=t&31; float acc[M][8]={};
+     for(int i0=w*U;i0<T;i0+=NW*U){ uint32_t v[U]; int c[U];
+         #pragma unroll
+@@ -96,7 +99,7 @@
+                 for(int j=0;j<8;j++) acc[m][j]+=a[j]*x; } } }
+     #pragma unroll
+     for(int m=0;m<M;m++) for(int j=0;j<8;j++) red[w][m][l*8+j]=acc[m][j];
+-    __syncthreads(); if(T) for(int m=0;m<M;m++) for(int i=t;i<TR;i+=NW*32){ float p=0; for(int k=0;k<NW;k++) p+=red[k][m][i]; out[(size_t(q.r[m])*P+part)*K+tile*TR+i]=p*rw[q.r[m]]; }
++    __syncthreads(); if(T) for(int m=0;m<M;m++) for(int i=t;i<TR;i+=NW*32){ float p=0; for(int k=0;k<NW;k++) p+=red[k][m][i]; fixed_add(out,size_t(q.r[m]/topk)*K+tile*TR+i,p*rw[q.r[m]]); }
+ }
+ template<int NW,int U,int P> __global__ void fc2(const Slot* slots,const float* inter,const uint8_t* W,const uint8_t* Z,const float* rw,float* out,int topk,float s,float is){
+     constexpr int GP=G/P,NP=GP*32; __shared__ float act[MR][NP]; __shared__ uint32_t mask[GP]; __shared__ int pre[GP+1]; __shared__ uint16_t list[NP]; __shared__ __align__(16) uint32_t sc[GP][TR/4]; __shared__ float red[NW][MR][TR];
+@@ -107,7 +110,7 @@
+     __syncthreads(); if(t<=GP){ int k=0; for(int g=0;g<t;g++) k+=__popc(mask[g]); pre[t]=k; }
+     __syncthreads(); for(int g=w;g<GP;g+=NW){ uint32_t m=mask[g]; if(m>>l&1) list[pre[g]+__popc(m&((1u<<l)-1))]=g*32+l; }
+     __syncthreads(); const int T=pre[GP]; const uint8_t* C=W+size_t(q.id)*WB+size_t(c0)*COLB+tile*(TR/2)+l*4;
+-    if(q.n==1) second<1,NW,U,NP,P>(q,C,T,act,list,sc,red,rw,out,part,tile); else if(q.n==2) second<2,NW,U,NP,P>(q,C,T,act,list,sc,red,rw,out,part,tile); else if(q.n==3) second<3,NW,U,NP,P>(q,C,T,act,list,sc,red,rw,out,part,tile); else second<4,NW,U,NP,P>(q,C,T,act,list,sc,red,rw,out,part,tile);
++    if(q.n==1) second<1,NW,U,NP,P>(q,C,T,act,list,sc,red,rw,out,topk,tile); else if(q.n==2) second<2,NW,U,NP,P>(q,C,T,act,list,sc,red,rw,out,topk,tile); else if(q.n==3) second<3,NW,U,NP,P>(q,C,T,act,list,sc,red,rw,out,topk,tile); else second<4,NW,U,NP,P>(q,C,T,act,list,sc,red,rw,out,topk,tile);
+ }
+ __global__ void tile(const uint8_t* src,uint32_t* dst){ // columns -> b12x tiles (standard pack)
+     __shared__ __align__(16) uint32_t sm[4096]; const int b=blockIdx.x,kt=b%KT,nt=(b/KT)%NT,t=threadIdx.x,l=t&31,w=t>>5; const size_t e=b/(KT*NT);
+@@ -117,25 +120,23 @@
+         for(int r=0;r<8;r++) sm[(g>>2)<<10|(l>>2)<<7|r<<4|(g&3)<<2|(l&3)]=v[r]; }
+     __syncthreads(); for(int i=t;i<1024;i+=256) ((uint4*)D)[i]=((uint4*)sm)[i];
+ }
+-constexpr int PARTS=4; // sum[route][part][K]: every block writes its own piece, `finish` adds them in a fixed order, so equal steps give equal bits
+-__global__ void finish(float* sum,uint32_t* out,int words,int topk){ // FP32 pieces -> BF16 output, and clear them for the next layer
+-    for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<words;i+=gridDim.x*blockDim.x){ float2* s=(float2*)(sum+size_t(i/(K/2))*topk*PARTS*K)+i%(K/2); float x=0.f,y=0.f;
+-        for(int k=0;k<topk*PARTS;k++){ float2 v=s[size_t(k)*(K/2)]; x+=v.x; y+=v.y; s[size_t(k)*(K/2)]=make_float2(0.f,0.f); } out[i]=bf2(x,y); } }
+-extern "C" size_t zs_sum_bytes(int rt){ return size_t(rt)*PARTS*K*sizeof(float); }
++__global__ void finish(float* sum,uint32_t* out,int words){ // sums -> BF16 output, and clear them for the next layer
++    for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<words;i+=gridDim.x*blockDim.x){ longlong2* s=(longlong2*)sum+i; const longlong2 v=*s; out[i]=bf2(float(v.x)*0x1p-32f,float(v.y)*0x1p-32f); *s=make_longlong2(0,0); } }
++extern "C" size_t zs_sum_bytes(int rt){ return size_t(rt)*K*sizeof(long long); } // at most one row a route
+ extern "C" size_t zs_bytes(int E,int scales){ return size_t(E)*(scales?SB:WB); }
+ extern "C" int zs_build(const void* w2,const void* sfb,void* W,void* S,int E,void* st){ build<<<E*NT*KT,256,0,(cudaStream_t)st>>>((const uint32_t*)w2,(const uint8_t*)sfb,(uint8_t*)W,(uint8_t*)S,0); return cudaGetLastError(); }
+ extern "C" int zs_tile(const void* W,void* w2,int E,void* st){ tile<<<E*NT*KT,256,0,(cudaStream_t)st>>>((const uint8_t*)W,(uint32_t*)w2); return cudaGetLastError(); }
+ extern "C" int zs_run(const void* inter,const void* W,const void* S,const void* ids,int id64,const void* rw,void* sum,void* out,int rt,int topk,int E,float s,void* st){ const int B=rt*NT*4;
+     if(id64) sparse<int64_t,4,8,4><<<B,128,0,(cudaStream_t)st>>>((const float*)inter,(const uint8_t*)W,(const uint8_t*)S,(const int64_t*)ids,(const float*)rw,(float*)sum,topk,E,s,1.f/s);
+     else sparse<int32_t,4,8,4><<<B,128,0,(cudaStream_t)st>>>((const float*)inter,(const uint8_t*)W,(const uint8_t*)S,(const int32_t*)ids,(const float*)rw,(float*)sum,topk,E,s,1.f/s);
+-    int words=rt/topk*K/2; finish<<<(words+255)/256,256,0,(cudaStream_t)st>>>((float*)sum,(uint32_t*)out,words,topk); return cudaGetLastError(); }
++    int words=rt/topk*K/2; finish<<<(words+255)/256,256,0,(cudaStream_t)st>>>((float*)sum,(uint32_t*)out,words); return cudaGetLastError(); }
+ extern "C" size_t zs_slot_bytes(int rt){ return size_t(rt)*sizeof(Slot); }
+ extern "C" int zs_fc1(const void* ids,int id64,void* slots,const void* a,const void* w1,const void* sf,void* inter,int rt,int topk,int E,void* st){ if(rt>512||E>512) return -1;
+     if(id64) group<int64_t><<<1,256,0,(cudaStream_t)st>>>((const int64_t*)ids,(Slot*)slots,rt,E); else group<int32_t><<<1,256,0,(cudaStream_t)st>>>((const int32_t*)ids,(Slot*)slots,rt,E);
+     fc1<1,2><<<rt*NT1,256,0,(cudaStream_t)st>>>((const Slot*)slots,(const __nv_bfloat16*)a,(const uint8_t*)w1,(const uint8_t*)sf,(float*)inter,topk); return cudaGetLastError(); }
+ extern "C" int zs_fc2(const void* slots,const void* inter,const void* W,const void* S,const void* rw,void* sum,void* out,int rt,int topk,float s,void* st){
+     fc2<4,8,4><<<rt*NT*4,128,0,(cudaStream_t)st>>>((const Slot*)slots,(const float*)inter,(const uint8_t*)W,(const uint8_t*)S,(const float*)rw,(float*)sum,topk,s,1.f/s);
+-    int words=rt/topk*K/2; finish<<<(words+255)/256,256,0,(cudaStream_t)st>>>((float*)sum,(uint32_t*)out,words,topk); return cudaGetLastError(); }
++    int words=rt/topk*K/2; finish<<<(words+255)/256,256,0,(cudaStream_t)st>>>((float*)sum,(uint32_t*)out,words); return cudaGetLastError(); }
+ // ---- sparse attention's picks in a fixed order. The top-k kernels write the chosen positions as they find them, attention then adds them in that order.
+ constexpr int PICKS=2048;
+ __global__ void order(uint32_t* idx,int rows,int stride){ // bitonic sort of one row in shared memory; unused entries (-1) are the largest as unsigned, so they stay last
