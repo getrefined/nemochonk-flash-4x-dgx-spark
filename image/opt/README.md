@@ -43,6 +43,12 @@ Face (revision `179060d3`, Apache-2.0), which keeps the numbering.
 | 0122 | Ours, on top of 0120: in steps of up to 48 rows, rows that picked the same expert share one read of its first matrix, and from 32 rows also of the second. Replaces b12x's small-step kernel for the first matrix | on with `VLLM_ML5_ZERO_SKIP_ROWS` | no. 16 users about +25%, one user unchanged |
 | 0123 | Ours: when one request runs alone and its last `COPY_MATCH` tokens appeared earlier in it, the scheduler asks for `COPY_DRAFTS` drafts and the worker copies them with vLLM's suffix matcher (own conversation only). Other steps use the MTP drafts. For sampling, a copied token counts as proposed with probability 1, so block verification still applies | `VLLM_ML5_COPY_DRAFTS=24`, `VLLM_ML5_COPY_MATCH=16`, with `num_speculative_tokens` 24, `num_speculative_tokens_per_batch_size` `[[1,1,24],[2,16,2]]` and `--prefix-match-unit 128` (`serve-fast.sh` sets all of them) | no |
 | 0124 | Ours: tool calls and other constrained output with speculative decoding. Draft tokens are tried on a copy of the grammar matcher instead of being rolled back, because `llguidance` before 1.10.0 keeps an outdated token mask after a rollback (vLLM requires a version below 1.8.0). Copying takes about 1 µs a step | none (always on) | fixes wrong tokens in constrained output; nothing else |
+| 0125 | vLLM pull request 74588 (commit `fc9a0e6d5`, code only): draft tokens whose scores are not numbers are rejected | none (always on) | no |
+| 0126 | vLLM pull request 63851 (commit `ca0459e04`, adapted): the prefix cache frees saved blocks from the end of the prompt in all cache groups | none (always on) | no |
+| 0127 | Ours: the routed experts' outputs are added in a fixed order, in b12x (its own option, for steps above 48 rows) and in `zero_skip.cu`. Before, the order was the order of arrival, so the same prompt gave slightly different scores on every read. Every version from `s8` on that uses the b12x experts is affected | `VLLM_ML5_REPEATABLE_EXPERTS=1` (`REPEATABLE=0` in `serve-fast.sh` switches 0128 and the b12x part of 0127 off; the part in `zero_skip.cu` is always on) | rounding order only. With 0128: long prompts read about 4% slower, no change with 1 or 4 users, 16 users about 4% slower (274 against 285 tokens a second on `s15`). A server that has handled other requests can still word the same request differently |
+| 0128 | Ours, needs 0127: sparse attention's 2,048 picks a row are sorted by position, and a tie for the last place goes to the earliest position | `VLLM_ML5_ORDER_PICKS=1` | only in the case of a tie |
+| 0129 | Ours: after 16 blank tokens in a row between JSON items, blanks are forbidden. Ends calls that ran on in blanks up to the token limit, but not other loops: see 0130 | `VLLM_GRAMMAR_MAX_BLANKS=16`, 0 is off | constrained output only |
+| 0130 | Ours: inside a JSON string, an escaped quote followed by `]`, `}`, `,` or `:` is forbidden when the same token without the backslash has at least 1% of its chance. This model, also with Mistral's full-precision dense layers, sometimes writes `\"],` where the string should end, and is then stuck inside a string it believes closed | `VLLM_QUOTE_TWINS=0.01`, 0 is off | constrained output only. One hard request, 300 times: 29 wrong and 8 of them endless before, 1 wrong and none endless after. 48 code files written through tool calls were identical with and without it |
 
 Build `s8` with the vendored `b12x` at `84fa0d61`: `B12X=84fa0d61 deploy/build-opt.sh "0102 0004 0005 0006 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204 0106 0107 0108 0109 0110 0111 0112 0113 0114 0115 0116" spark-m5f:s8`.
 
@@ -57,4 +63,8 @@ Build `s12.1` with the `s12` list plus `0124`, tagged `spark-m5f:s12.1`. In full
 
 Build `s13` with the `s12` list plus `0123`, tagged `spark-m5f:s13`.
 
-Build `s14` (the default of `deploy/serve-fast.sh`) with the `s13` list plus `0124`, tagged `spark-m5f:s14`.
+Build `s14` with the `s13` list plus `0124`, tagged `spark-m5f:s14`.
+
+Build `s15` with the `s14` list plus `0125 0126`, tagged `spark-m5f:s15`.
+
+Build `s17` (the default of `deploy/serve-fast.sh`) with the `s15` list plus `0127 0128 0129 0130`, tagged `spark-m5f:s17`. `s16` was a test version.

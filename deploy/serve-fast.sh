@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start the gated spark-m5f:s14 production configuration across all four DGX Sparks
+# Start the gated spark-m5f:s17 production configuration across all four DGX Sparks
 # (b12x 84fa0d61, sharded 8-bit stack, bit-exact BF12+CSR target lm_head, b12x W4A8 MoE,
 # b12x SM121 CuTe-DSL GDP prefill, fused Triton GDP decode, shared-expert overlap,
 # two-stage lm_head, integer copies of the dense layers for small steps, zero-skipping and shared reads in the routed experts,
@@ -18,7 +18,7 @@ case "${1:-start}" in
   *) echo "usage: serve-fast.sh [start|stop|status]"; exit 2 ;;
 esac
 
-export IMAGE=${IMAGE:-spark-m5f:s14}
+export IMAGE=${IMAGE:-spark-m5f:s17}
 export MAX_MODEL_LEN=${MAX_MODEL_LEN:-1048576}
 export KV_GIB=${KV_GIB:-16}
 export MAX_SEQS=${MAX_SEQS:-16}
@@ -48,8 +48,14 @@ FAST_ENV+=" -e NCCL_PROTO=^LL128 -e NCCL_BUFFSIZE=2097152 -e OMP_NUM_THREADS=1 -
 FAST_ENV+=" -e VLLM_ML5_HEAD_SHORTLIST=${HEAD_SHORTLIST:-128}"
 FAST_ENV+=" -e VLLM_ML5_DENSE_DECODE_BITS=${DECODE_BITS:-6} -e VLLM_ML5_DENSE_DECODE_GROUP=${DECODE_GROUP:-$([ -n "${DECODE_CODES:-}" ] && echo 64 || echo 128)} -e VLLM_ML5_DENSE_DECODE_MAX_M=${DECODE_MAX_M:-48}"
 [ -z "${DECODE_CODES:-}" ] || FAST_ENV+=" -v $DECODE_CODES:/codes:ro -e VLLM_ML5_DENSE_DECODE_CODES=/codes"
+# 0127 and 0128: a prompt gives the same bits on every read. REPEATABLE=0 switches off what they change for prompts; the fixed order in zero_skip.cu stays.
+FAST_ENV+=" -e VLLM_ML5_REPEATABLE_EXPERTS=${REPEATABLE:-1} -e VLLM_ML5_ORDER_PICKS=${REPEATABLE:-1}"
 FAST_ENV+=" -e VLLM_ML5_ZERO_SKIP_ROWS=${ZERO_SKIP_ROWS:-48} -e VLLM_ML5_GDP_B12X_CHECKPOINT=${SAVE_STATE_IN_PASS:-1}"
 [ "$COPY_DRAFTS" -eq 0 ] || FAST_ENV+=" -e VLLM_ML5_COPY_DRAFTS=$COPY_DRAFTS -e VLLM_ML5_COPY_MATCH=${COPY_MATCH:-16}"
+# 0129 and 0130, for tool calls and JSON output; 0 switches one off.
+FAST_ENV+=" -e VLLM_GRAMMAR_MAX_BLANKS=${MAX_BLANKS:-16} -e VLLM_QUOTE_TWINS=${QUOTE_TWINS:-0.01}"
+# Mistral recommends temperature 1.0, top_p 1.0 and min_p 0.005. This is the default for requests that do not set min_p themselves.
+export EXTRA_ARGS="--override-generation-config.min_p ${MIN_P:-0.005} ${EXTRA_ARGS:-}"
 export EXTRA_ENV="$FAST_ENV ${EXTRA_ENV:-}"
 
 "$HERE/serve.sh" start

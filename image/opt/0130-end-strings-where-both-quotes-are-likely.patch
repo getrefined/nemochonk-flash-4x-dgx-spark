@@ -1,0 +1,140 @@
+# Ours. In a JSON string the model can close the string (`"],`) or write an escaped quote (`\"],`). Where the escaped one belongs, the plain
+# one has next to no chance. Where the plain one has at least VLLM_QUOTE_TWINS (0.01) of the escaped one's chance, the escaped one is forbidden.
+# Covers 7 token pairs, and only inside JSON strings of constrained output. 0 switches it off.
+--- a/vllm/v1/worker/gpu/structured_outputs.py
++++ b/vllm/v1/worker/gpu/structured_outputs.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
++
+ import numpy as np
+ import torch
+ 
+@@ -9,8 +11,54 @@
+ from vllm.v1.worker.gpu.input_batch import InputBatch
+ 
+ 
++# Inside a JSON string a model can close the string (`"],`) or write an escaped quote (`\\"],`). Where the escaped one
++# belongs, the plain one has practically no chance (below 1e-6 measured). Where both have a real one, the string ends
++# here; taking the escaped one would leave the model writing on in a string it believes closed.
++_QUOTE_TWINS = float(os.environ.get("VLLM_QUOTE_TWINS", "0.01"))
++
++
++def quote_twins(token_bytes: list[bytes]) -> tuple[list[int], list[int], int]:
++    """Ids of `\\"X` and of its twin `"X` (X starts with ] } , or :), and of a line break, which JSON strings forbid."""
++    ids = {b: i for i, b in reversed(list(enumerate(token_bytes)))}
++    pairs = [
++        (i, ids[b[1:]])
++        for i, b in enumerate(token_bytes)
++        if len(b) > 2 and b[:2] == b'\\"' and b[2:3] in (b"]", b"}", b",", b":") and b[1:] in ids
++    ]
++    return [p[0] for p in pairs], [p[1] for p in pairs], ids[b"\n"]
++
++
++def end_strings_(
++    logits: torch.Tensor,
++    first_row: torch.Tensor,
++    position: torch.Tensor,
++    num_rows: torch.Tensor,
++    in_string: torch.Tensor,
++    escaped: torch.Tensor,
++    plain: torch.Tensor,
++    log_ratio: float,
++) -> None:
++    """Forbid an escaped twin whose plain twin (allowed here) has at least exp(log_ratio) times its chance."""
++    active = in_string & (position < num_rows)
++    rows = torch.where(active, first_row + position, 0)
++    esc = logits[rows[:, None], escaped[None, :]]
++    pla = logits[rows[:, None], plain[None, :]]
++    drop = active[:, None] & (pla > float("-inf")) & (pla - esc >= log_ratio)
++    # Inactive entries all point to row 0, so add up the marks instead of writing rows back.
++    marks = torch.zeros(logits.shape[0], escaped.numel(), dtype=torch.int32, device=logits.device)
++    marks.index_add_(0, rows, drop.to(torch.int32))
++    logits.index_copy_(1, escaped, logits[:, escaped].masked_fill(marks > 0, float("-inf")))
++
++
+ class StructuredOutputsWorker:
+-    def __init__(self, vocab_size: int, mask_stride: int):
++    def __init__(
++        self,
++        vocab_size: int,
++        mask_stride: int,
++        token_bytes: list[bytes] | None = None,
++    ):
++        self.twins = quote_twins(token_bytes) if token_bytes and _QUOTE_TWINS > 0 else None
++        self.twin_ids: tuple[torch.Tensor, torch.Tensor] | None = None
+         # The kernel reads each bitmask word once, so it reads them over UVA.
+         # Start at one row: the pools grow to the largest batch actually seen.
+         self.logits_indices = UvaBufferPool(1, torch.int32)
+@@ -53,6 +101,40 @@
+             vocab_size,
+             MASK_STRIDE=self.mask_stride,
+         )
++        if self.twins is not None:
++            self._end_strings(logits, input_batch, mapping, grammar_bitmask)
++
++    def _end_strings(
++        self,
++        logits: torch.Tensor,
++        input_batch: InputBatch,
++        mapping: list[int],
++        grammar_bitmask: np.ndarray,
++    ) -> None:
++        escaped, plain, line_break = self.twins
++        words = grammar_bitmask.view(np.uint32)
++        bit = lambda i: (words[:, i // 32] >> np.uint32(i % 32)) & 1
++        in_string = (bit(line_break) == 0) & (bit(escaped[0]) == 1)
++        if not in_string.any():
++            return
++        device = logits.device
++        if self.twin_ids is None:
++            self.twin_ids = tuple(
++                torch.tensor(x, dtype=torch.int64, device=device) for x in (escaped, plain)
++            )
++        where = np.stack([np.asarray(mapping, dtype=np.int64), in_string.astype(np.int64)])
++        where = torch.from_numpy(where).pin_memory().to(device, non_blocking=True)
++        request, position = where[0] // self.mask_stride, where[0] % self.mask_stride
++        ends = input_batch.cu_num_logits.to(torch.int64)
++        end_strings_(
++            logits,
++            ends[request],
++            position,
++            ends[request + 1] - ends[request],
++            where[1].bool(),
++            *self.twin_ids,
++            float(np.log(_QUOTE_TWINS)),
++        )
+ 
+ 
+ # Adapted from
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -609,7 +609,9 @@
+                 logprobs_mode=self.model_config.logprobs_mode,
+             )
+             self.structured_outputs_worker = StructuredOutputsWorker(
+-                vocab_size=self.vocab_size, mask_stride=self.decode_query_len
++                vocab_size=self.vocab_size,
++                mask_stride=self.decode_query_len,
++                token_bytes=self._token_bytes(),
+             )
+ 
+         if self.is_pooling_model and self.is_last_pp_rank:
+@@ -2391,6 +2393,16 @@
+ 
+     @torch.inference_mode()
+     @step_eplb_after()
++    def _token_bytes(self) -> list[bytes] | None:
++        from vllm.tokenizers import cached_tokenizer_from_config
++        from vllm.utils.mistral import is_mistral_tokenizer
++
++        tokenizer = cached_tokenizer_from_config(self.model_config)
++        if not is_mistral_tokenizer(tokenizer):
++            return None
++        ll = tokenizer.llg_tokenizer
++        return [b"" if ll.is_special_token(i) else ll.decode_bytes([i]) for i in range(ll.vocab_size)]
++
+     def sample_tokens(
+         self, grammar_output: GrammarOutput | None
+     ) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:

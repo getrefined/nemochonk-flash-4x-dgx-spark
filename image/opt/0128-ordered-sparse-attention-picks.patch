@@ -1,0 +1,109 @@
+# Ours. Makes sparse attention repeatable: its 2,048 picks a row were written in varying order, and a tie for the last place went to
+# whichever thread came first. Picks are now sorted by position and a tie goes to the earliest one. Needs 0127 (kernels in zero_skip.cu).
+# Switch: VLLM_ML5_ORDER_PICKS=1.
+--- a/vllm/model_executor/layers/sparse_attn_indexer.py
++++ b/vllm/model_executor/layers/sparse_attn_indexer.py
+@@ -2,6 +2,9 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Custom Sparse Attention Indexer layers."""
+ 
++import os
++import functools
++import ctypes
+ import math
+ from functools import partial
+ from typing import TYPE_CHECKING
+@@ -617,6 +620,48 @@
+     )
+ 
+ 
++_ORDER_LIB = None
++
++
++def _order_lib():
++    global _ORDER_LIB
++    if _ORDER_LIB is None:
++        lib = ctypes.CDLL(os.environ.get("VLLM_ML5_ZERO_SKIP_LIB", "/opt/spark-m5f/libzskip.so"))
++        lib.zs_order.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
++        lib.zs_ties.argtypes = [ctypes.c_void_p, ctypes.c_longlong, ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_int] * 3 + [ctypes.c_void_p]
++        _ORDER_LIB = lib
++    return _ORDER_LIB
++
++
++def _break_ties_(logits: torch.Tensor, row_ends: torch.Tensor, picks: torch.Tensor) -> None:
++    """VLLM_ML5_ORDER_PICKS=1: when several positions share the lowest chosen score, keep the earliest ones. The
++    top-k kernels keep whichever they see first, so one tie could change the rest of a long prompt."""
++    rows = logits.shape[0]
++    if os.environ.get("VLLM_ML5_ORDER_PICKS", "0") != "1" or rows == 0 or logits.shape[1] == 0:
++        return
++    if logits.dtype != torch.float32 or logits.stride(1) != 1 or picks.dtype != torch.int32 or picks.stride(1) != 1:
++        raise RuntimeError("break-ties: unexpected scores or index buffer")
++    if row_ends.dtype != torch.int32 or not row_ends.is_contiguous() or row_ends.numel() != rows or picks.shape[0] < rows:
++        raise RuntimeError("break-ties: unexpected row lengths")
++    stream = torch.cuda.current_stream(picks.device).cuda_stream
++    err = _order_lib().zs_ties(logits.data_ptr(), logits.stride(0), row_ends.data_ptr(), picks.data_ptr(), picks.stride(0), rows, picks.shape[1], stream)
++    if err != 0:
++        raise RuntimeError(f"break-ties failed: {err}")
++
++
++def _order_picks_(picks: torch.Tensor, rows: int) -> None:
++    """VLLM_ML5_ORDER_PICKS=1: sort each row of chosen positions. The top-k kernels write them in the order they
++    are found, which differs from run to run, and attention's sums then differ in their last bits."""
++    if os.environ.get("VLLM_ML5_ORDER_PICKS", "0") != "1" or rows == 0:
++        return
++    if picks.dtype != torch.int32 or picks.stride(1) != 1 or picks.shape[0] < rows:
++        raise RuntimeError("order-picks: unexpected index buffer")
++    stream = torch.cuda.current_stream(picks.device).cuda_stream
++    err = _order_lib().zs_order(picks.data_ptr(), rows, picks.stride(0), picks.shape[1], stream)
++    if err != 0:
++        raise RuntimeError(f"order-picks failed: {err}")
++
++
+ @eager_break_during_capture
+ def sparse_attn_indexer(
+     hidden_states: torch.Tensor,
+@@ -1141,6 +1186,8 @@
+                             topk_indices[rows],
+                             topk_tokens,
+                         )
++                        if row_starts is None:
++                            _break_ties_(logits, row_ends, topk_indices[rows])
+ 
+             if deinterleave_idx is None:
+                 # Under the PCP path the top-k already ran over the whole
+@@ -1403,6 +1450,12 @@
+             topk_tokens,
+             attn_metadata_narrowed.max_seq_len,
+         )
++        if decode_metadata.global_seq_lens is None:
++            _break_ties_(
++                logits,
++                get_indexer_topk(topk_backend)._row_ends(seq_lens, next_n, logits.shape[0]).contiguous(),
++                topk_indices,
++            )
+ 
+         if decode_metadata.global_seq_lens is not None:
+             _merge_dcp_topk_global(
+@@ -1431,6 +1484,13 @@
+     return topk_indices_buffer
+ 
+ 
++@functools.wraps(sparse_attn_indexer)
++def _sparse_attn_indexer_ordered(hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
++    picks = sparse_attn_indexer(hidden_states, *args, **kwargs)
++    _order_picks_(picks, hidden_states.shape[0])
++    return picks
++
++
+ def sparse_attn_indexer_fake(
+     hidden_states: torch.Tensor,
+     k_cache_prefix: LayerNameType,
+@@ -1467,7 +1527,7 @@
+ 
+ direct_register_custom_op(
+     op_name="sparse_attn_indexer",
+-    op_func=sparse_attn_indexer,
++    op_func=_sparse_attn_indexer_ordered,
+     mutates_args=["topk_indices_buffer", "candidate_blocks"],
+     fake_impl=sparse_attn_indexer_fake,
+     dispatch_key=current_platform.dispatch_key,

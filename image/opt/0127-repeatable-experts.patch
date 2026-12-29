@@ -1,0 +1,161 @@
+# Ours. Makes the experts' sums repeatable: the same prompt gives the same bits. Outputs of the routed experts were added in
+# whatever order they finished. b12x now uses its fixed output order for large steps, and zero_skip.cu (0120, 0122) adds in route order.
+# Switch: VLLM_ML5_REPEATABLE_EXPERTS=1.
+--- a/vllm/model_executor/layers/fused_moe/b12x.py
++++ b/vllm/model_executor/layers/fused_moe/b12x.py
+@@ -82,6 +82,16 @@
+     return int(spec.shape[0])
+ 
+ 
++def _repeatable_options(tokens: int) -> dict[str, bool]:
++    """VLLM_ML5_REPEATABLE_EXPERTS=1: b12x adds the experts' outputs in a fixed order instead of as they
++    finish, so a repeated step gives the same bits. Steps that zero-skipping serves have their own fixed order."""
++    if os.environ.get("VLLM_ML5_REPEATABLE_EXPERTS", "0") != "1":
++        return {}
++    if int(tokens) <= int(os.environ.get("VLLM_ML5_ZERO_SKIP_ROWS", "0")):
++        return {}
++    return {"deterministic_output": True}
++
++
+ def _b12x_moe_execution_plan(
+     *,
+     tokens: int,
+@@ -98,6 +108,7 @@
+ 
+     return fused_moe.plan_execution(
+         **clamp_options,
++        **_repeatable_options(tokens),
+         num_tokens=max(int(tokens), 1),
+         num_topk=int(topk),
+         device=prepared.w1_fp4.device,
+@@ -749,6 +760,7 @@
+                 device=prepared.w1_fp4.device,
+                 weight_plan=prepared.plan,
+                 core_token_counts=(key[0],),
++                **_repeatable_options(key[0]),
+                 route_num_experts=0,
+                 quant_mode=self._quant_mode,
+                 apply_router_weight_on_input=key[3],
+@@ -969,6 +981,7 @@
+     ptr, num = ctypes.c_void_p, ctypes.c_int
+     lib = ctypes.CDLL(os.environ.get("VLLM_ML5_ZERO_SKIP_LIB", "/opt/spark-m5f/libzskip.so"))
+     lib.zs_bytes.restype, lib.zs_bytes.argtypes = ctypes.c_size_t, [num, num]
++    lib.zs_sum_bytes.restype, lib.zs_sum_bytes.argtypes = ctypes.c_size_t, [num]
+     lib.zs_build.argtypes = [ptr, ptr, ptr, ptr, num, ptr]
+     lib.zs_tile.argtypes = [ptr, ptr, num, ptr]
+     lib.zs_slot_bytes.restype, lib.zs_slot_bytes.argtypes = ctypes.c_size_t, [num]
+@@ -978,7 +991,7 @@
+     scales: dict[int, torch.Tensor] = {}  # w2 address -> scales in column order
+     twins: dict[int, Any] = {}  # w2 address -> the same package with w2 pointing at the scratch tiles
+     tiles: list[torch.Tensor] = []
+-    sums: list[torch.Tensor] = []  # FP32 output sums, always left at zero
++    sums: list[torch.Tensor] = []  # FP32 pieces of the output, one per route and part, always left at zero
+     slots: list[torch.Tensor] = []  # which rows share which expert, rebuilt on the GPU for every layer
+     calls = [0]
+ 
+@@ -1036,7 +1049,7 @@
+             sf1 = prepared.w1_blockscale.view(torch.uint8)
+             need(min(int(sfb.min()), int(sf1.min())) > 0 and max(int(sfb.max()), int(sf1.max())) < 255, "a scale is 0 or 255, which the kernel does not decode")
+             if not sums:
+-                sums.append(torch.zeros(rows * k, dtype=torch.float32, device=w2.device))
++                sums.append(torch.zeros(lib.zs_sum_bytes(512) // 4, dtype=torch.float32, device=w2.device))
+                 slots.append(torch.empty(lib.zs_slot_bytes(512), dtype=torch.uint8, device=w2.device))
+             if not tiles:
+                 tiles.append(torch.empty(lib.zs_bytes(experts, 0), dtype=torch.uint8, device=w2.device))
+--- a/vllm/model_executor/layers/fused_moe/zero_skip.cu
++++ b/vllm/model_executor/layers/fused_moe/zero_skip.cu
+@@ -41,14 +41,15 @@
+             for(int j=0;j<4;j++){ acc[j]+=a[j]*(x*__uint_as_float((s0>>(8*j)&0xFFu)<<23)); acc[4+j]+=a[4+j]*(x*__uint_as_float((s1>>(8*j)&0xFFu)<<23)); } } }
+     #pragma unroll
+     for(int j=0;j<8;j++) red[w][l*8+j]=acc[j];
+-    __syncthreads(); if(T) for(int i=t;i<TR;i+=NW*32){ float p=0; for(int k=0;k<NW;k++) p+=red[k][i]; atomicAdd(&out[size_t(r/topk)*K+tile*TR+i],p*rw[r]); }
++    __syncthreads(); if(T) for(int i=t;i<TR;i+=NW*32){ float p=0; for(int k=0;k<NW;k++) p+=red[k][i]; out[(size_t(r)*P+part)*K+tile*TR+i]=p*rw[r]; }
+ }
+ // ---- one read per expert: rows that picked the same expert share it. A slot = one expert and up to MR rows; `group` fills the slots on the GPU.
+ constexpr int MR=4,KT1=K/128,NT1=N/256; constexpr size_t W1B=size_t(NT1)*KT1*16384,S1B=size_t(NT1)*KT1*1024; struct Slot{ int id,n,r[MR]; };
+ template<class ID> __global__ void group(const ID* ids,Slot* slots,int rt,int E){ // counting sort by expert, cut into slots of MR; E<=512
+-    __shared__ int cnt[512],base[512],sum[33]; __shared__ short rank[512]; const int t=threadIdx.x;
++    __shared__ int cnt[512],base[512],sum[33]; __shared__ short rank[512],key[512]; const int t=threadIdx.x;
+     for(int i=t;i<512;i+=256) cnt[i]=0; __syncthreads();
+-    for(int i=t;i<rt;i+=256){ long long v=ids[i]; if(v>=0&&v<E) rank[i]=atomicAdd(&cnt[v],1); } __syncthreads();
++    for(int i=t;i<rt;i+=256){ long long v=ids[i]; bool ok=v>=0&&v<E; key[i]=ok?short(v):short(-1); if(ok) atomicAdd(&cnt[v],1); } __syncthreads();
++    for(int i=t;i<rt;i+=256){ int k=0; for(int j=0;j<i;j++) k+=key[j]==key[i]; rank[i]=short(k); } __syncthreads(); // rows keep their order, so a repeated step makes the same slots
+     if(t<32){ int a=0; for(int k=0;k<16;k++) a+=(cnt[t*16+k]+MR-1)/MR; sum[t]=a; } __syncthreads();
+     for(int e=t;e<512;e+=256){ int a=0; for(int k=0;k<e/16;k++) a+=sum[k]; for(int k=e&~15;k<e;k++) a+=(cnt[k]+MR-1)/MR; base[e]=a; } __syncthreads();
+     const int used=base[511]+(cnt[511]+MR-1)/MR; for(int q=t;q<rt;q+=256) if(q>=used) slots[q].n=0;
+@@ -80,7 +81,7 @@
+     __shared__ __align__(16) float sx[MR][K/P]; const int b=blockIdx.x; const Slot q=slots[b/(NT1*P)]; if(!q.n) return; const int nt=(b/P)%NT1,part=b%P;
+     if(q.n==1) first<1,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx); else if(q.n==2) first<2,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx); else if(q.n==3) first<3,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx); else first<4,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx);
+ }
+-template<int M,int NW,int U,int NP> __device__ __forceinline__ void second(const Slot& q,const uint8_t* C,int T,const float (*act)[NP],const uint16_t* list,const uint32_t (*sc)[TR/4],float (*red)[MR][TR],const float* rw,float* out,int topk,int tile){
++template<int M,int NW,int U,int NP,int P> __device__ __forceinline__ void second(const Slot& q,const uint8_t* C,int T,const float (*act)[NP],const uint16_t* list,const uint32_t (*sc)[TR/4],float (*red)[MR][TR],const float* rw,float* out,int part,int tile){
+     const int t=threadIdx.x,w=t>>5,l=t&31; float acc[M][8]={};
+     for(int i0=w*U;i0<T;i0+=NW*U){ uint32_t v[U]; int c[U];
+         #pragma unroll
+@@ -95,7 +96,7 @@
+                 for(int j=0;j<8;j++) acc[m][j]+=a[j]*x; } } }
+     #pragma unroll
+     for(int m=0;m<M;m++) for(int j=0;j<8;j++) red[w][m][l*8+j]=acc[m][j];
+-    __syncthreads(); if(T) for(int m=0;m<M;m++) for(int i=t;i<TR;i+=NW*32){ float p=0; for(int k=0;k<NW;k++) p+=red[k][m][i]; atomicAdd(&out[size_t(q.r[m]/topk)*K+tile*TR+i],p*rw[q.r[m]]); }
++    __syncthreads(); if(T) for(int m=0;m<M;m++) for(int i=t;i<TR;i+=NW*32){ float p=0; for(int k=0;k<NW;k++) p+=red[k][m][i]; out[(size_t(q.r[m])*P+part)*K+tile*TR+i]=p*rw[q.r[m]]; }
+ }
+ template<int NW,int U,int P> __global__ void fc2(const Slot* slots,const float* inter,const uint8_t* W,const uint8_t* Z,const float* rw,float* out,int topk,float s,float is){
+     constexpr int GP=G/P,NP=GP*32; __shared__ float act[MR][NP]; __shared__ uint32_t mask[GP]; __shared__ int pre[GP+1]; __shared__ uint16_t list[NP]; __shared__ __align__(16) uint32_t sc[GP][TR/4]; __shared__ float red[NW][MR][TR];
+@@ -106,7 +107,7 @@
+     __syncthreads(); if(t<=GP){ int k=0; for(int g=0;g<t;g++) k+=__popc(mask[g]); pre[t]=k; }
+     __syncthreads(); for(int g=w;g<GP;g+=NW){ uint32_t m=mask[g]; if(m>>l&1) list[pre[g]+__popc(m&((1u<<l)-1))]=g*32+l; }
+     __syncthreads(); const int T=pre[GP]; const uint8_t* C=W+size_t(q.id)*WB+size_t(c0)*COLB+tile*(TR/2)+l*4;
+-    if(q.n==1) second<1,NW,U,NP>(q,C,T,act,list,sc,red,rw,out,topk,tile); else if(q.n==2) second<2,NW,U,NP>(q,C,T,act,list,sc,red,rw,out,topk,tile); else if(q.n==3) second<3,NW,U,NP>(q,C,T,act,list,sc,red,rw,out,topk,tile); else second<4,NW,U,NP>(q,C,T,act,list,sc,red,rw,out,topk,tile);
++    if(q.n==1) second<1,NW,U,NP,P>(q,C,T,act,list,sc,red,rw,out,part,tile); else if(q.n==2) second<2,NW,U,NP,P>(q,C,T,act,list,sc,red,rw,out,part,tile); else if(q.n==3) second<3,NW,U,NP,P>(q,C,T,act,list,sc,red,rw,out,part,tile); else second<4,NW,U,NP,P>(q,C,T,act,list,sc,red,rw,out,part,tile);
+ }
+ __global__ void tile(const uint8_t* src,uint32_t* dst){ // columns -> b12x tiles (standard pack)
+     __shared__ __align__(16) uint32_t sm[4096]; const int b=blockIdx.x,kt=b%KT,nt=(b/KT)%NT,t=threadIdx.x,l=t&31,w=t>>5; const size_t e=b/(KT*NT);
+@@ -116,19 +117,44 @@
+         for(int r=0;r<8;r++) sm[(g>>2)<<10|(l>>2)<<7|r<<4|(g&3)<<2|(l&3)]=v[r]; }
+     __syncthreads(); for(int i=t;i<1024;i+=256) ((uint4*)D)[i]=((uint4*)sm)[i];
+ }
+-__global__ void finish(float* sum,uint32_t* out,int words){ // FP32 sums -> BF16 output, and clear the sums for the next layer
+-    for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<words;i+=gridDim.x*blockDim.x){ float2 v=((float2*)sum)[i]; out[i]=bf2(v.x,v.y); ((float2*)sum)[i]=make_float2(0.f,0.f); } }
++constexpr int PARTS=4; // sum[route][part][K]: every block writes its own piece, `finish` adds them in a fixed order, so equal steps give equal bits
++__global__ void finish(float* sum,uint32_t* out,int words,int topk){ // FP32 pieces -> BF16 output, and clear them for the next layer
++    for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<words;i+=gridDim.x*blockDim.x){ float2* s=(float2*)(sum+size_t(i/(K/2))*topk*PARTS*K)+i%(K/2); float x=0.f,y=0.f;
++        for(int k=0;k<topk*PARTS;k++){ float2 v=s[size_t(k)*(K/2)]; x+=v.x; y+=v.y; s[size_t(k)*(K/2)]=make_float2(0.f,0.f); } out[i]=bf2(x,y); } }
++extern "C" size_t zs_sum_bytes(int rt){ return size_t(rt)*PARTS*K*sizeof(float); }
+ extern "C" size_t zs_bytes(int E,int scales){ return size_t(E)*(scales?SB:WB); }
+ extern "C" int zs_build(const void* w2,const void* sfb,void* W,void* S,int E,void* st){ build<<<E*NT*KT,256,0,(cudaStream_t)st>>>((const uint32_t*)w2,(const uint8_t*)sfb,(uint8_t*)W,(uint8_t*)S,0); return cudaGetLastError(); }
+ extern "C" int zs_tile(const void* W,void* w2,int E,void* st){ tile<<<E*NT*KT,256,0,(cudaStream_t)st>>>((const uint8_t*)W,(uint32_t*)w2); return cudaGetLastError(); }
+ extern "C" int zs_run(const void* inter,const void* W,const void* S,const void* ids,int id64,const void* rw,void* sum,void* out,int rt,int topk,int E,float s,void* st){ const int B=rt*NT*4;
+     if(id64) sparse<int64_t,4,8,4><<<B,128,0,(cudaStream_t)st>>>((const float*)inter,(const uint8_t*)W,(const uint8_t*)S,(const int64_t*)ids,(const float*)rw,(float*)sum,topk,E,s,1.f/s);
+     else sparse<int32_t,4,8,4><<<B,128,0,(cudaStream_t)st>>>((const float*)inter,(const uint8_t*)W,(const uint8_t*)S,(const int32_t*)ids,(const float*)rw,(float*)sum,topk,E,s,1.f/s);
+-    int words=rt/topk*K/2; finish<<<(words+255)/256,256,0,(cudaStream_t)st>>>((float*)sum,(uint32_t*)out,words); return cudaGetLastError(); }
++    int words=rt/topk*K/2; finish<<<(words+255)/256,256,0,(cudaStream_t)st>>>((float*)sum,(uint32_t*)out,words,topk); return cudaGetLastError(); }
+ extern "C" size_t zs_slot_bytes(int rt){ return size_t(rt)*sizeof(Slot); }
+ extern "C" int zs_fc1(const void* ids,int id64,void* slots,const void* a,const void* w1,const void* sf,void* inter,int rt,int topk,int E,void* st){ if(rt>512||E>512) return -1;
+     if(id64) group<int64_t><<<1,256,0,(cudaStream_t)st>>>((const int64_t*)ids,(Slot*)slots,rt,E); else group<int32_t><<<1,256,0,(cudaStream_t)st>>>((const int32_t*)ids,(Slot*)slots,rt,E);
+     fc1<1,2><<<rt*NT1,256,0,(cudaStream_t)st>>>((const Slot*)slots,(const __nv_bfloat16*)a,(const uint8_t*)w1,(const uint8_t*)sf,(float*)inter,topk); return cudaGetLastError(); }
+ extern "C" int zs_fc2(const void* slots,const void* inter,const void* W,const void* S,const void* rw,void* sum,void* out,int rt,int topk,float s,void* st){
+     fc2<4,8,4><<<rt*NT*4,128,0,(cudaStream_t)st>>>((const Slot*)slots,(const float*)inter,(const uint8_t*)W,(const uint8_t*)S,(const float*)rw,(float*)sum,topk,s,1.f/s);
+-    int words=rt/topk*K/2; finish<<<(words+255)/256,256,0,(cudaStream_t)st>>>((float*)sum,(uint32_t*)out,words); return cudaGetLastError(); }
++    int words=rt/topk*K/2; finish<<<(words+255)/256,256,0,(cudaStream_t)st>>>((float*)sum,(uint32_t*)out,words,topk); return cudaGetLastError(); }
++// ---- sparse attention's picks in a fixed order. The top-k kernels write the chosen positions as they find them, attention then adds them in that order.
++constexpr int PICKS=2048;
++__global__ void order(uint32_t* idx,int rows,int stride){ // bitonic sort of one row in shared memory; unused entries (-1) are the largest as unsigned, so they stay last
++    __shared__ __align__(16) uint32_t s[PICKS]; const int t=threadIdx.x; uint32_t* x=idx+size_t(blockIdx.x)*stride;
++    for(int i=t;i<PICKS;i+=256) s[i]=x[i]; __syncthreads();
++    for(int k=2;k<=PICKS;k*=2) for(int j=k/2;j>0;j/=2){ for(int c=t;c<PICKS/2;c+=256){ const int i=((c&~(j-1))<<1)|(c&(j-1)); const uint32_t a=s[i],b=s[i+j]; if((a>b)==((i&k)==0)){ s[i]=b; s[i+j]=a; } } __syncthreads(); }
++    for(int i=t;i<PICKS;i+=256) x[i]=s[i];
++}
++extern "C" int zs_order(void* idx,int rows,int stride,int width,void* st){ if(width!=PICKS||rows<=0) return -1; order<<<rows,256,0,(cudaStream_t)st>>>((uint32_t*)idx,rows,stride); return cudaGetLastError(); }
++// Several positions can share the lowest chosen score, and the top-k then keeps whichever it saw first. Here the earliest positions get those places.
++__global__ void ties(const float* L,size_t stride,const int* ends,int* picks,int pstride){
++    __shared__ float sc[PICKS],mn[8]; __shared__ int cnt[2],pos[256]; const int t=threadIdx.x,w=t>>5,row=blockIdx.x,n=ends[row]; if(n<=PICKS) return; // every position is chosen
++    const float* x=L+size_t(row)*stride; int* o=picks+size_t(row)*pstride; if(t<2) cnt[t]=0; float m=INFINITY;
++    for(int i=t;i<PICKS;i+=256){ const int p=o[i]; const float v=p>=0&&p<n?x[p]:INFINITY; sc[i]=v; m=fminf(m,v); }
++    for(int k=16;k;k>>=1) m=fminf(m,__shfl_xor_sync(~0u,m,k)); if(!(t&31)) mn[w]=m; __syncthreads(); m=mn[0]; for(int k=1;k<8;k++) m=fminf(m,mn[k]); if(m==INFINITY) return;
++    int c=0,a=0; for(int i=t;i<PICKS;i+=256) c+=sc[i]==m; for(int i=t;i<n;i+=256) a+=x[i]==m; if(c) atomicAdd(&cnt[0],c); if(a) atomicAdd(&cnt[1],a); __syncthreads();
++    if(cnt[0]==cnt[1]) return; // nobody was left out
++    int slot=0,left=cnt[0]; __syncthreads();
++    for(int b=0;b<n&&left>0;b+=256){ pos[t]=b+t<n&&x[b+t]==m; __syncthreads(); int k=0; for(int i=0;i<256;i++) k+=pos[i]; k=min(k,left);
++        if(!t){ int q=0; for(int i=0;q<k;i++) if(pos[i]){ while(sc[slot]!=m) slot++; o[slot++]=b+i; q++; } } left-=k; __syncthreads(); }
++}
++extern "C" int zs_ties(const void* L,long long stride,const void* ends,void* picks,int pstride,int rows,int width,void* st){ if(width!=PICKS||rows<=0) return -1; ties<<<rows,256,0,(cudaStream_t)st>>>((const float*)L,size_t(stride),(const int*)ends,(int*)picks,pstride); return cudaGetLastError(); }

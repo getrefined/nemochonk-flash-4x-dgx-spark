@@ -1,0 +1,100 @@
+# Ours. Ends runs of blanks between JSON items: after VLLM_GRAMMAR_MAX_BLANKS (16) blank tokens in a row, blanks are forbidden as long as
+# something else is allowed. Text inside strings is not affected. 0 switches it off.
+--- a/vllm/v1/structured_output/backend_guidance.py
++++ b/vllm/v1/structured_output/backend_guidance.py
+@@ -8,6 +8,7 @@
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Any
+ 
++import numpy as np
+ import torch
+ from transformers import TokenizersBackend
+ 
+@@ -218,6 +219,33 @@
+         pass
+ 
+ 
++# Between two JSON items a grammar allows any number of blanks. A model that has lost its place there (it wrote a
++# wrong word just before, and what it wants to write next is forbidden) can go on writing blanks up to the token limit.
++_MAX_BLANKS = int(os.environ.get("VLLM_GRAMMAR_MAX_BLANKS", "16"))
++_FEW_CHOICES = 4096  # inside a string far more tokens are allowed; blanks there are text and stay free
++
++
++def _blank_bits(ll_tokenizer: Any, vocab_size: int) -> tuple[frozenset[int], np.ndarray]:
++    """The tokens made only of blanks, as ids and as a bitmask row."""
++    cached = _BLANKS.get(id(ll_tokenizer))
++    if cached is None:
++        ids = [
++            i
++            for i in range(ll_tokenizer.vocab_size)
++            if not ll_tokenizer.is_special_token(i)
++            and (text := ll_tokenizer.decode_bytes([i]))
++            and not text.strip(b" \t\r\n")
++        ]
++        bits = np.zeros((vocab_size + 31) // 32, dtype=np.uint32)
++        for i in ids:
++            bits[i // 32] |= np.uint32(1 << (i % 32))
++        cached = _BLANKS[id(ll_tokenizer)] = (frozenset(ids), bits, ll_tokenizer)
++    return cached[0], cached[1]
++
++
++_BLANKS: dict[int, tuple[frozenset[int], np.ndarray, Any]] = {}
++
++
+ @dataclass
+ class GuidanceGrammar(StructuredOutputGrammar):
+     ll_matcher: llguidance.LLMatcher
+@@ -226,6 +254,7 @@
+     printed_error: bool = False
+     terminated: bool = False
+     rollback_lag: int = 0
++    blanks: int = 0  # blank tokens in a row, up to now
+ 
+     def check_error(self):
+         if not self.printed_error:
+@@ -280,6 +309,11 @@
+         if eos_index is not None:
+             self.terminated = True
+ 
++        if _MAX_BLANKS > 0:
++            blank_ids, _ = _blank_bits(self.ll_tokenizer, self.vocab_size)
++            for token in tokens:
++                self.blanks = self.blanks + 1 if token in blank_ids else 0
++
+         self.check_error()
+ 
+         return True
+@@ -308,6 +342,7 @@
+     def rollback(self, num_tokens: int) -> None:
+         if num_tokens > 0:
+             self.ll_matcher.rollback(num_tokens - self.rollback_lag)
++            self.blanks = max(0, self.blanks - num_tokens)
+             self.terminated = False
+             self.rollback_lag = 0
+             self.check_error()
+@@ -325,12 +360,25 @@
+         # this will automatically return [EOS] mask if the matcher is stopped
+         # or otherwise in an error state
+         llguidance_torch.fill_next_token_bitmask(self.ll_matcher, bitmask, idx)
++        if 0 < _MAX_BLANKS <= self.blanks:
++            self._end_blank_run(bitmask, idx)
+         self.check_error()
+ 
++    def _end_blank_run(self, bitmask: torch.Tensor, idx: int) -> None:
++        """Forbid further blanks between JSON items, as long as something else is allowed."""
++        _, blank_bits = _blank_bits(self.ll_tokenizer, self.vocab_size)
++        row = bitmask[idx].numpy().view(np.uint32)
++        rest = row[: blank_bits.size] & ~blank_bits
++        if 0 < int(np.bitwise_count(rest).sum()) <= _FEW_CHOICES:
++            if self.blanks == _MAX_BLANKS:
++                logger.warning("Grammar: %d blank tokens in a row, no more allowed here", self.blanks)
++            row[: blank_bits.size] = rest
++
+     def is_terminated(self) -> bool:
+         return self.terminated
+ 
+     def reset(self):
++        self.blanks = 0
+         # This method may be not needed anymore? TODO
+         self.ll_matcher.reset()
+ 
