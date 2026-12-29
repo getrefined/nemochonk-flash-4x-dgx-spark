@@ -6,7 +6,7 @@ NVIDIA DGX Sparks.
 **Status (2026-12-29): it runs, with the full 1M-token context, on four Sparks cabled in a
 ring with no switch, or through a switch.**
 
-**Fix, 2026-12-29: rebuild to `s19` if you use tool calls or a fixed output format.** Two separate faults are fixed:
+**Fix, 2026-12-29: rebuild to `s19.1` if you use tool calls or a fixed output format.** Two separate faults are fixed:
 
 - **Wrong characters inside tool calls** (fixed in `s12.1`, patch `0124`). A bug in `llguidance` before 1.10.0
   ([#389](https://github.com/guidance-ai/llguidance/issues/389)): after vLLM undid a rejected draft token, the next token could
@@ -18,6 +18,11 @@ ring with no switch, or through a switch.**
   with `0129` alone 8 never ended and 21 were garbled; on `s19` all 300 were clean.
 
 Plain chat without tools was not affected by either. The build line is in [image/opt](image/opt/README.md).
+
+**`s19.1` corrects a slip in our own patch `0130`:** a helper sat between `sample_tokens` and its two decorators, so sampling ran without
+`torch.inference_mode()` and vLLM's expert balancing step. The full set of checks gives the same accuracy as `s19`. Measured once, some
+hours after a restart, `s19.1` wrote 69 to 71 tok/s for one user, 152 to 157 for 4 and 273 to 277 for 16: up to about 3% under the `s19` figures
+below, and we have not yet timed the two one after the other.
 
 **Also new in `s19`:** the same prompt now gives bit-identical scores on every read (`0127`, `0128`, `0131`). What the model writes can still
 differ between runs on a server that has already handled other requests, even at temperature 0. Requests that do not set `min_p` now get
@@ -34,7 +39,7 @@ Mistral's recommended 0.005 (`MIN_P=0` switches it off).
 | `s12`: + zero-skipping experts, prompts read in one pass, one read for each expert | uncapped | 75 | 152 to 162 | 276 to 288 | 2,696 | +0.53% / +0.26% |
 | `s13`: + drafts copied from the conversation | uncapped | 73 to 75, [file edits up to 285](#copied-drafts) | 156 to 168 | 273 to 282 | 2,685 | +0.48% / +0.29% |
 | `s13` with [GPTQ codes](#the-integer-codes), not published yet | uncapped | 82, file edits up to 303 | 160 to 167 | 277 to 286 | 2,683 | +0.53% / +0.35% |
-| **`s19`: + tool call fixes, repeatable prompt reads (the default)** | uncapped | **71 to 73** | **152 to 157** | **281 to 285** | **2,489** | **+0.55% / +0.26%** |
+| **`s19` and `s19.1`: + tool call fixes, repeatable prompt reads (the default)** | uncapped | **71 to 73** | **152 to 157** | **281 to 285** | **2,489** | **+0.55% / +0.26%** |
 | `s19` with the GPTQ codes | uncapped | 80 to 81 | 158 to 168 | 282 to 295 | | +0.55% / +0.30% |
 
 All at temperature 0, except that the `s12`, `s13` and `s19` ranges cover temperatures 0 and 1. "Capped" is a 2,200 MHz limit on the GPU clock that these Sparks ran with

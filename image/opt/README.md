@@ -70,5 +70,5 @@ Build `s15` with the `s14` list plus `0125 0126`, tagged `spark-m5f:s15`.
 
 Build `s17` with the `s15` list plus `0127 0128 0129 0130`, tagged `spark-m5f:s17`.
 
-Build `s19` (the default of `deploy/serve-fast.sh`) with the `s17` list plus `0131`, tagged `spark-m5f:s19`. `s16` and `s18` were test versions. In full:
-`B12X=84fa0d61 deploy/build-opt.sh "0102 0004 0005 0006 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204 0106 0107 0108 0109 0110 0111 0112 0113 0114 0115 0116 0117 0118 0119 0120 0121 0122 0123 0124 0125 0126 0127 0128 0129 0130 0131" spark-m5f:s19`.
+Build `s19.1` (the default of `deploy/serve-fast.sh`) with the `s17` list plus `0131`, tagged `spark-m5f:s19.1`. It is `s19` with `0130` corrected: the first `0130` left `sample_tokens` without its decorators. `s16` and `s18` were test versions. In full:
+`B12X=84fa0d61 deploy/build-opt.sh "0102 0004 0005 0006 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204 0106 0107 0108 0109 0110 0111 0112 0113 0114 0115 0116 0117 0118 0119 0120 0121 0122 0123 0124 0125 0126 0127 0128 0129 0130 0131" spark-m5f:s19.1`.

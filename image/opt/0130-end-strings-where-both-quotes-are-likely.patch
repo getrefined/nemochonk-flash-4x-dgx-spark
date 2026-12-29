@@ -123,8 +123,6 @@
          if self.is_pooling_model and self.is_last_pp_rank:
 @@ -2391,6 +2393,16 @@
  
-     @torch.inference_mode()
-     @step_eplb_after()
 +    def _token_bytes(self) -> list[bytes] | None:
 +        from vllm.tokenizers import cached_tokenizer_from_config
 +        from vllm.utils.mistral import is_mistral_tokenizer
@@ -135,6 +133,8 @@
 +        ll = tokenizer.llg_tokenizer
 +        return [b"" if ll.is_special_token(i) else ll.decode_bytes([i]) for i in range(ll.vocab_size)]
 +
+     @torch.inference_mode()
+     @step_eplb_after()
      def sample_tokens(
          self, grammar_output: GrammarOutput | None
      ) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
