@@ -3,16 +3,25 @@
 Mistral 5 Flash (`mistralai/NemoChonk-Flash-422B-A24B-Preview`, 422B total / 24B active) on four
 NVIDIA DGX Sparks.
 
-**Status (2026-12-27): it runs, with the full 1M-token context, on four Sparks cabled in a
+**Status (2026-12-29): it runs, with the full 1M-token context, on four Sparks cabled in a
 ring with no switch, or through a switch.**
 
-**Fix, 2026-12-28: rebuild to `s12.1` if you use tool calls or a fixed output format.** Earlier versions could write
-a wrong character inside a tool call, such as `',` where only `",` was possible, and sometimes went on into nonsense.
-The cause is a bug in `llguidance` before 1.10.0 ([#389](https://github.com/guidance-ai/llguidance/issues/389)):
-after vLLM undid a rejected draft token, the next token could be held to the rules of the undone position. Patch `0124` tries
-drafts on a copy instead. With the `s12` settings a test request went wrong at 4 of 60 list items without the patch, and at 0 of 300 on `s12.1`.
-Plain chat without tools was not affected. Seen on `s12`; the older versions use the same vLLM, so treat them as affected.
-The build line is in [image/opt](image/opt/README.md). The speeds and accuracy below were measured on `s12`; the patch does not touch the model's calculations.
+**Fix, 2026-12-29: rebuild to `s19` if you use tool calls or a fixed output format.** Two separate faults are fixed:
+
+- **Wrong characters inside tool calls** (fixed in `s12.1`, patch `0124`). A bug in `llguidance` before 1.10.0
+  ([#389](https://github.com/guidance-ai/llguidance/issues/389)): after vLLM undid a rejected draft token, the next token could
+  be held to the rules of the undone position. `s12` and most likely every older version are affected.
+- **Tool calls that never end, or end as garbage** (fixed in `s19`, patches `0129` and `0130`). The model itself, at full precision
+  too, sometimes writes `\"],` where `"],` should close a string. The string then stays open, and the model fills it with blanks or
+  repeats itself. `s19` rules out the escaped form inside JSON strings when the plain form is a real candidate (at least 1% of
+  its odds), and stops long runs of blanks. One request that set this off, repeated 300 times: 9 replies never ended on `s15`;
+  with `0129` alone 8 never ended and 21 were garbled; on `s19` all 300 were clean.
+
+Plain chat without tools was not affected by either. The build line is in [image/opt](image/opt/README.md).
+
+**Also new in `s19`:** the same prompt now gives bit-identical scores on every read (`0127`, `0128`, `0131`). What the model writes can still
+differ between runs on a server that has already handled other requests, even at temperature 0. Requests that do not set `min_p` now get
+Mistral's recommended 0.005 (`MIN_P=0` switches it off).
 
 | Version | GPU clock | 1 user | 4 users | 16 users | Prefill at 120K | Perplexity change |
 |---|---|---|---|---|---|---|
@@ -23,21 +32,28 @@ The build line is in [image/opt](image/opt/README.md). The speeds and accuracy b
 | `s8` through a switch | uncapped | 54 to 56 | 116 to 129 | 237 to 247 | 2,826 | same weights / +0.26% |
 | `s10`: + 6-bit copies of the dense layers for decoding, two-stage `lm_head`, through a switch | uncapped | 66 | 130 to 139 | 249 to 255 | 2,827 | +0.48% / +0.25% |
 | `s12`: + zero-skipping experts, prompts read in one pass, one read for each expert | uncapped | 75 | 152 to 162 | 276 to 288 | 2,696 | +0.53% / +0.26% |
-| **`s13`: + drafts copied from the conversation (the default)** | uncapped | **73 to 75, [file edits up to 285](#copied-drafts)** | **156 to 168** | **273 to 282** | **2,685** | **+0.48% / +0.29%** |
+| `s13`: + drafts copied from the conversation | uncapped | 73 to 75, [file edits up to 285](#copied-drafts) | 156 to 168 | 273 to 282 | 2,685 | +0.48% / +0.29% |
 | `s13` with [GPTQ codes](#the-integer-codes), not published yet | uncapped | 82, file edits up to 303 | 160 to 167 | 277 to 286 | 2,683 | +0.53% / +0.35% |
+| **`s19`: + tool call fixes, repeatable prompt reads (the default)** | uncapped | **71 to 73** | **152 to 157** | **281 to 285** | **2,489** | **+0.55% / +0.26%** |
+| `s19` with the GPTQ codes | uncapped | 80 to 81 | 158 to 168 | 282 to 295 | | +0.55% / +0.30% |
 
-All at temperature 0, except that the `s12` and `s13` ranges cover temperatures 0 and 1. "Capped" is a 2,200 MHz limit on the GPU clock that these Sparks ran with
+All at temperature 0, except that the `s12`, `s13` and `s19` ranges cover temperatures 0 and 1. "Capped" is a 2,200 MHz limit on the GPU clock that these Sparks ran with
 for cooling; uncapped they hold 2,400 to 2,500 MHz under load. The cap came off and the switch
 went in between the two `s8` rows, so their difference is not the clock alone. Ranges are over
-repeated runs; the 120K figures are single runs, for `s13` from the retrieval test. The accuracy figures for `s13` with the codes come from a test version that
+repeated runs; the 120K figures are single runs, for `s13` and `s19` from the retrieval test. The accuracy figures for `s13` with the codes come from a test version that
 copied after 12 matching tokens instead of 16; the final image scored +0.35% on the decode path. `s10` and later have not been measured on a ring.
 
 `s12` and `s13` read long prompts 4 to 6% slower than `s10` and are faster with 1, 4 and 16 users.
 
+**What the fixes in `s19` cost.** `s13` and `s19` one after the other on freshly restarted Sparks, both with the default 6-bit copies: 73.5 against
+72.0 tok/s for one user, 154 against 155 for four, 288 against 283 for sixteen, and 3,102 against 2,986 tok/s reading a 46K prompt.
+Before that restart, after days of loading models, the same `s13` image ran at only 70.5 tok/s for one user. If your speeds have
+drifted down, restart the Sparks. The 120K figure for `s19` is from before the restart. File edits were not timed again on `s19`.
+
 Tokens a second in total; prefill in tokens a second. The perplexity change is against the
 full-precision reference, on the prefill path and on the decode path, each with a 95%
 interval inside +1%. Tool calling (128 of 130 cases against 128 on `s8`) and coding (119 to 120 of 120
-tasks, run in a sandbox) show no significant change. Retrieval of five facts is 5 of 5 from 8K to 1M tokens (`s12` and `s13`: at 30K and 120K). Start to ready takes about
+tasks, run in a sandbox) show no significant change. Retrieval of five facts is 5 of 5 from 8K to 1M tokens (`s12`, `s13` and `s19`: at 30K and 120K). Start to ready takes about
 230–240 s (260–300 s from `s10` on). Every row but the first was measured with kernel 7.0.0-1027 and driver 580.196.07; that
 host update added 4 to 6% by itself.
 
@@ -90,7 +106,7 @@ Total output tokens per second at temperature 0. Each gain is for one user, agai
 | One read for each expert that several rows share (`s12` with the codes) | 80 to 84 | about +1% | 157 to 165 | 279 to 299 | 2,677 to 2,707 | +0.50% / +0.32% |
 | Drafts copied from the conversation (`s13` with the codes) | 82; file edits 120 to 303 | 0%; file edits up to 2.8 times | 160 to 167 | 277 to 286 | 2,683 | +0.53% / +0.35% |
 
-**From 25 to 75 tok/s for one user, 3 times as fast, and about 83 with the GPTQ codes.** Reading prompts in one pass is for follow-up turns: the first
+**From 25 to about 73 tok/s for one user, nearly 3 times as fast, and about 80 with the GPTQ codes (`s19`).** Reading prompts in one pass is for follow-up turns: the first
 token after 1,500 new tokens comes in 0.95 s instead of 1.28 s. Perplexity changes are on the prefill path, then the decode path,
 against the weights as shipped; blank means that step was not scored on its own.
 
@@ -121,7 +137,7 @@ Details are in the [research notes](docs/research/).
 
 ## Copied drafts
 
-When one request runs alone and its last 16 tokens have appeared earlier in the conversation, `s13` copies the next 24 tokens from
+When one request runs alone and its last 16 tokens have appeared earlier in the conversation, `s13` and later copy the next 24 tokens from
 there and checks them all in one step. Otherwise it drafts 2 tokens with the MTP head as before. Every copied token is
 verified like any other draft, and only the request's own conversation is searched.
 
@@ -205,4 +221,4 @@ It stands on other people's work, listed in `NOTICE`: the four-Spark vLLM recipe
 `christopherowen/spark-ds41f`, the b12x kernels from `local-inference-lab/flashinfer`, and
 pull requests to vLLM and to Mistral's fork. What is ours: the ring and repeatability fixes
 (0101 to 0103), the latent-projection patches (0106, 0107), two fixes for 4-bit dense layers
-(0108, 0109), the two-stage head and the integer decode copies (0117, 0118), given codes, zero-skipping, in-pass state and shared expert reads (0119 to 0122), copied drafts (0123), the tool call fix (0124), the accuracy gate and the measurements.
+(0108, 0109), the two-stage head and the integer decode copies (0117, 0118), given codes, zero-skipping, in-pass state and shared expert reads (0119 to 0122), copied drafts (0123), the tool call fixes (0124, 0129, 0130), repeatable prompt reads (0127, 0128, 0131), the accuracy gate and the measurements.
