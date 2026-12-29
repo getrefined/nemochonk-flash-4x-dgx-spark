@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start the gated spark-m5f:s19.1 production configuration across all four DGX Sparks
+# Start the gated spark-m5f:s20 production configuration across all four DGX Sparks
 # (b12x 84fa0d61, sharded 8-bit stack, bit-exact BF12+CSR target lm_head, b12x W4A8 MoE,
 # b12x SM121 CuTe-DSL GDP prefill, fused Triton GDP decode, shared-expert overlap,
 # two-stage lm_head, integer copies of the dense layers for small steps, zero-skipping and shared reads in the routed experts,
@@ -18,7 +18,7 @@ case "${1:-start}" in
   *) echo "usage: serve-fast.sh [start|stop|status]"; exit 2 ;;
 esac
 
-export IMAGE=${IMAGE:-spark-m5f:s19.1}
+export IMAGE=${IMAGE:-spark-m5f:s20}
 export MAX_MODEL_LEN=${MAX_MODEL_LEN:-1048576}
 export KV_GIB=${KV_GIB:-16}
 export MAX_SEQS=${MAX_SEQS:-16}
@@ -51,6 +51,8 @@ FAST_ENV+=" -e VLLM_ML5_DENSE_DECODE_BITS=${DECODE_BITS:-6} -e VLLM_ML5_DENSE_DE
 # 0127 and 0128: a prompt gives the same bits on every read. REPEATABLE=0 switches off what they change for prompts; the fixed order in zero_skip.cu stays.
 FAST_ENV+=" -e VLLM_ML5_REPEATABLE_EXPERTS=${REPEATABLE:-1} -e VLLM_ML5_ORDER_PICKS=${REPEATABLE:-1}"
 FAST_ENV+=" -e VLLM_ML5_ZERO_SKIP_ROWS=${ZERO_SKIP_ROWS:-48} -e VLLM_ML5_GDP_B12X_CHECKPOINT=${SAVE_STATE_IN_PASS:-1}"
+# 0132: prompts rebuild only the experts they use; up to SHORT_PROMPT_ROWS rows they skip the rebuild. USED_ONLY=0 or SHORT_PROMPT_ROWS=0 switches one off.
+FAST_ENV+=" -e VLLM_ML5_USED_ONLY=${USED_ONLY:-1} -e VLLM_ML5_CHUNK_ROWS=${SHORT_PROMPT_ROWS:-240}"
 [ "$COPY_DRAFTS" -eq 0 ] || FAST_ENV+=" -e VLLM_ML5_COPY_DRAFTS=$COPY_DRAFTS -e VLLM_ML5_COPY_MATCH=${COPY_MATCH:-16}"
 # 0129 and 0130, for tool calls and JSON output; 0 switches one off.
 FAST_ENV+=" -e VLLM_GRAMMAR_MAX_BLANKS=${MAX_BLANKS:-16} -e VLLM_QUOTE_TWINS=${QUOTE_TWINS:-0.01}"

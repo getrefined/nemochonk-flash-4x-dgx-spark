@@ -1,12 +1,105 @@
 # nemochonk-flash-4x-dgx-spark
 
-Mistral 5 Flash (`mistralai/NemoChonk-Flash-422B-A24B-Preview`, 422B total / 24B active) on four
-NVIDIA DGX Sparks.
+## The short version
 
-**Status (2026-12-29): it runs, with the full 1M-token context, on four Sparks cabled in a
-ring with no switch, or through a switch.**
+**Mistral 5 Flash (422B) on four NVIDIA DGX Sparks, with its full 1M-token context.** About 2.5 times as fast as
+Mistral's weights run untuned, for about half a percent of accuracy.
 
-**Fix, 2026-12-29: rebuild to `s19.1` if you use tool calls or a fixed output format.** Two separate faults are fixed:
+| Tokens a second | Untuned | **Default** | **With [our codes](#what-are-our-codes)** |
+|---|---|---|---|
+| **1 user** | 28 | **70** | **78** |
+| **4 users, total** | 76 | **155** | **165** |
+| **16 users, total** | 165 | **278** | **284** |
+| **Reading a 46K prompt** | 2,316 | **3,060** | **3,040** |
+| **Accuracy loss, reading / writing** | none | 0.55% / 0.25% | 0.55% / 0.27% |
+| **Extra download** | none | none | [15 GB](https://huggingface.co/therefineryjsy/NemoChonk-Flash-422B-A24B-Decode-Codes-4x-DGX-Spark) |
+
+- **Our codes** are optional, smaller copies of some of the weights that make writing faster: **[get them from Hugging Face](https://huggingface.co/therefineryjsy/NemoChonk-Flash-422B-A24B-Decode-Codes-4x-DGX-Spark)**.
+- **`s20` is the current version.** Follow-up turns start up to twice as fast, and at temperature 0 a request on its own gets the same answer every time ([details](#what-s20-adds)).
+- **Do not use anything before `s19.1` for tool calls.** Older versions could garble them or never finish them ([details](#what-s19-fixes)).
+- **You need** four DGX Sparks, joined in a [ring](#start-here) with no switch or through a [switch](#using-a-switch) that supports RoCE, and Mistral's weights
+  ([`mistralai/NemoChonk-Flash-422B-A24B-Preview`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)). A 100G switch works
+  too: we measured writing 3 to 9% slower and prompt reading about 15% slower.
+
+Our two columns are `s20`. All measured on the same Sparks through a 200G switch, with no GPU clock limit. Accuracy loss is the rise in perplexity against Mistral's weights.
+
+## What are our codes?
+
+They are smaller copies of some of Flash's weights, which the engine uses while it writes. They are optional, and we made them ourselves:
+**[download them from Hugging Face](https://huggingface.co/therefineryjsy/NemoChonk-Flash-422B-A24B-Decode-Codes-4x-DGX-Spark)** (15 GB in total, 3.9 GB for each Spark).
+
+**Why they are faster.** For every step it writes, a Spark has to read the weights from memory, and that is what limits its speed. Smaller
+weights take less time to read.
+
+| | Default | With our codes |
+|---|---|---|
+| Size of each weight copy | 6 bits | 5 bits, and 4 bits in 40 of the 276 layers |
+| How they are made | Rounded when the engine starts | Made in advance with GPTQ |
+| Extra download | None | 15 GB |
+| One user | 70 tok/s | 78 tok/s |
+
+**Why they lose so little.** Simple rounding treats each weight on its own. GPTQ rounds them one after another and adjusts the remaining
+weights to make up for the error so far, using real inputs recorded from the model. That is how 4 and 5 bits stay close to the accuracy of 6.
+
+**Credit.** Using separate, smaller weights for writing was published earlier, on 2026-12-18, by
+[`ericlewis/spark-nemochonk`](https://github.com/ericlewis/spark-nemochonk), with plain 4-bit copies. Our part is the GPTQ rounding to 4 and 5 bits.
+
+**What they do not change.** Prompts are still read with the 8-bit weights, and the experts stay exactly as Mistral shipped them. You still
+need Mistral's original weights.
+
+**To use them,** put each Spark's file (`codes-rank<r>-of-4.safetensors`) in the same directory path on every Spark, then:
+
+```bash
+DECODE_CODES=/home/you/m5f/codes deploy/serve-fast.sh start
+```
+
+The build command for the image is in [image/opt](image/opt/README.md).
+
+## How we got here
+
+The default setup only, without our codes. Tokens a second in total.
+
+| Version | What changed | 1 user | 4 users | 16 users | Reading a 120K prompt |
+|---|---|---|---|---|---|
+| As shipped | Mistral's weights, untuned | 28 | 76 | 165 | 2,080 |
+| Tuned | Full precision, better settings (ring, clock capped) | 35 | 98 | 216 | 2,132 |
+| `s8` | 8-bit dense layers, faster experts, a switch, no clock cap | 55 | 122 | 242 | 2,826 |
+| `s10` | 6-bit copies for writing | 66 | 134 | 252 | 2,827 |
+| `s13` | Skips zeros in the experts, copies repeated text | 74 | 154 | 288 | 2,685 |
+| `s19` | Tool call fixes, repeatable reading | 72 | 155 | 283 | 2,525 |
+| **`s20`** | **Quicker follow-up turns, repeatable writing** | **70** | **155** | **278** | **2,520** |
+
+Each figure is the middle of repeated runs; some reading figures are single runs. `s19` was timed straight after a restart of the Sparks, `s20` later in the
+day; `s19.1`, timed under the same conditions as `s20`, gave 70, 153 and 275, so `s20` does not write slower. [Every step on its own](#what-each-step-added) is further down.
+
+## What `s20` adds
+
+**Follow-up turns start sooner** (`0132`). Before reading a prompt, the engine turned the weights of all 512 experts in a layer back into the
+form its prompt kernel needs. A short prompt uses only some of them, so now only those are done, and prompts of up to 240 tokens skip the step.
+
+| New tokens in the turn, on top of about 10,000 cached | First token before | `s20` |
+|---|---|---|
+| 40 | 0.45 s | **0.23 s** |
+| 120 | 0.49 s | **0.30 s** |
+| 250 | 0.55 s | **0.43 s** |
+| 460 | 0.62 s | **0.51 s** |
+| 900 | 0.70 s | **0.62 s** |
+| 1,800 | 0.91 s | **0.83 s** |
+
+Real code and prose, one user, with our codes; "before" is the same engine with both changes switched off. Longer prompts gain about 3%. Rebuilding only the experts in use
+gives the same scores to the last bit, also with junk written into the skipped ones. The route for up to 240 tokens uses another kernel, so it rounds
+slightly differently. `USED_ONLY=0` and `SHORT_PROMPT_ROWS=0` switch them off.
+
+**Writing is repeatable** (`0133`). Parts of the writing kernels in `humming` added numbers up in the order in which their workers finished, so
+rounding differed from run to run. They now use a fixed order, at no speed cost that we could measure. Of 12 long replies at temperature 0, 12 came out
+identical when asked again, also after heavy use; on `s19.1` it was 6. This holds for one request at a time: with others running
+alongside, steps have other sizes and round differently.
+
+**Loading new weights into a running server is refused.** It would have mixed old and new weights without a warning. Restart the server instead.
+
+## What `s19` fixes
+
+**Rebuild to `s19.1` or later if you use tool calls or a fixed output format.** Two separate faults are fixed:
 
 - **Wrong characters inside tool calls** (fixed in `s12.1`, patch `0124`). A bug in `llguidance` before 1.10.0
   ([#389](https://github.com/guidance-ai/llguidance/issues/389)): after vLLM undid a rejected draft token, the next token could
@@ -19,51 +112,20 @@ ring with no switch, or through a switch.**
 
 Plain chat without tools was not affected by either. The build line is in [image/opt](image/opt/README.md).
 
-**`s19.1` corrects a slip in our own patch `0130`:** a helper sat between `sample_tokens` and its two decorators, so sampling ran without
-`torch.inference_mode()` and vLLM's expert balancing step. The full set of checks gives the same accuracy as `s19`. Measured once, some
-hours after a restart, `s19.1` wrote 69 to 71 tok/s for one user, 152 to 157 for 4 and 273 to 277 for 16: up to about 3% under the `s19` figures
-below, and we have not yet timed the two one after the other.
-
-**Also new in `s19`:** the same prompt now gives bit-identical scores on every read (`0127`, `0128`, `0131`). What the model writes can still
-differ between runs on a server that has already handled other requests, even at temperature 0. Requests that do not set `min_p` now get
+**Also new in `s19`:** the same prompt now gives bit-identical scores on every read (`0127`, `0128`, `0131`).
+Requests that do not set `min_p` now get
 Mistral's recommended 0.005 (`MIN_P=0` switches it off).
-
-| Version | GPU clock | 1 user | 4 users | 16 users | Prefill at 120K | Perplexity change |
-|---|---|---|---|---|---|---|
-| Mistral's weights as shipped, 3 draft tokens (before the host update below) | capped | 25.0 | 73.6 | 181 | | reference |
-| Full precision, tuned (2 draft tokens, quantised draft head, ring RDMA all-reduce, fused linear-attention decode) | capped | 35.3 | 98.0 | 216 | 2,132 | not lossy |
-| `s7`: trunk, linear attention and latent projections in MXFP8, up-projection split across the Sparks | capped | 51.5 | 119 | 242 | 2,319 | +0.46% / +0.27% |
-| `s8`: + `b12x 84fa0d61` W4A8 MoE & CuTe-DSL GDP prefill, lossless BF12 `lm_head`, shared-expert overlap, 16K chunks, `block`/`probabilistic` MTP-2 | capped | 53.6 | 122 | 248 | 2,753 | +0.49% / +0.25% |
-| `s8` through a switch | uncapped | 54 to 56 | 116 to 129 | 237 to 247 | 2,826 | same weights / +0.26% |
-| `s10`: + 6-bit copies of the dense layers for decoding, two-stage `lm_head`, through a switch | uncapped | 66 | 130 to 139 | 249 to 255 | 2,827 | +0.48% / +0.25% |
-| `s12`: + zero-skipping experts, prompts read in one pass, one read for each expert | uncapped | 75 | 152 to 162 | 276 to 288 | 2,696 | +0.53% / +0.26% |
-| `s13`: + drafts copied from the conversation | uncapped | 73 to 75, [file edits up to 285](#copied-drafts) | 156 to 168 | 273 to 282 | 2,685 | +0.48% / +0.29% |
-| `s13` with [GPTQ codes](#the-integer-codes), not published yet | uncapped | 82, file edits up to 303 | 160 to 167 | 277 to 286 | 2,683 | +0.53% / +0.35% |
-| **`s19` and `s19.1`: + tool call fixes, repeatable prompt reads (the default)** | uncapped | **71 to 73** | **152 to 157** | **281 to 285** | **2,489** | **+0.55% / +0.26%** |
-| `s19` with the GPTQ codes | uncapped | 80 to 81 | 158 to 168 | 282 to 295 | | +0.55% / +0.30% |
-
-All at temperature 0, except that the `s12`, `s13` and `s19` ranges cover temperatures 0 and 1. "Capped" is a 2,200 MHz limit on the GPU clock that these Sparks ran with
-for cooling; uncapped they hold 2,400 to 2,500 MHz under load. The cap came off and the switch
-went in between the two `s8` rows, so their difference is not the clock alone. Ranges are over
-repeated runs; the 120K figures are single runs, for `s13` and `s19` from the retrieval test. The accuracy figures for `s13` with the codes come from a test version that
-copied after 12 matching tokens instead of 16; the final image scored +0.35% on the decode path. `s10` and later have not been measured on a ring.
-
-`s12` and `s13` read long prompts 4 to 6% slower than `s10` and are faster with 1, 4 and 16 users.
 
 **What the fixes in `s19` cost.** `s13` and `s19` one after the other on freshly restarted Sparks, both with the default 6-bit copies: 73.5 against
 72.0 tok/s for one user, 154 against 155 for four, 288 against 283 for sixteen, and 3,102 against 2,986 tok/s reading a 46K prompt.
 Before that restart, after days of loading models, the same `s13` image ran at only 70.5 tok/s for one user. If your speeds have
-drifted down, restart the Sparks. The 120K figure for `s19` is from before the restart. File edits were not timed again on `s19`.
+drifted down, restart the Sparks. `s19.1` corrects a mistake in `0130` and runs at the same speed. File edits were not timed again after `s13`.
 
-Tokens a second in total; prefill in tokens a second. The perplexity change is against the
-full-precision reference, on the prefill path and on the decode path, each with a 95%
-interval inside +1%. Tool calling (128 of 130 cases against 128 on `s8`) and coding (119 to 120 of 120
-tasks, run in a sandbox) show no significant change. Retrieval of five facts is 5 of 5 from 8K to 1M tokens (`s12`, `s13` and `s19`: at 30K and 120K). Start to ready takes about
-230–240 s (260–300 s from `s10` on). Every row but the first was measured with kernel 7.0.0-1027 and driver 580.196.07; that
-host update added 4 to 6% by itself.
+## Accuracy
 
-**Correction, 2026-12-27:** for a few hours the `s11` rows here gave prefill-path figures (+0.34 to +0.37%) that were
-decode-path scores with one request at a time. The prefill path had not been scored for `s11`; the `s12` figures above are from that test.
+Perplexity is compared with Mistral's weights at full precision, on the reading path and on the writing path, each with a 95% interval
+inside +1%. Tool calling (128 of 130 cases against 128 on `s8`) and coding (119 to 120 of 120 tasks, run in a sandbox) show no significant
+change. Retrieval of five facts is 5 of 5 from 8K to 1M tokens (`s12`, `s13`, `s19` and `s20`: at 30K and 120K).
 
 Every lossy step is scored by the accuracy gate in `tools/gate` before it is kept. Settings
 that failed it, or gained nothing, are written up too: 4-bit dense layers, 8-bit expert
@@ -84,7 +146,9 @@ that gap and to run the model tensor-parallel across four Sparks cabled in a rin
 
 ## What each step added
 
-Total output tokens per second at temperature 0. Each gain is for one user, against the row above it.
+Total output tokens per second. Each gain is for one user, against the row above it. From "GPTQ copies instead" on, every row uses [our codes](#what-are-our-codes),
+so compare those rows with each other and not with the tables above. Steps before the switch ran with a 2,200 MHz limit on the GPU clock, for cooling.
+The first row is the original measurement, before the host update.
 
 | Step | 1 user | Gain | 4 users | 16 users | Prefill at 120K | Perplexity change |
 |---|---|---|---|---|---|---|
@@ -110,8 +174,9 @@ Total output tokens per second at temperature 0. Each gain is for one user, agai
 | Prompts read in one pass, FP32 sums (`s11`) | 79 to 84 | 0% | 146 to 160 | 225 to 228 | 2,646 to 2,719 | not run / +0.33% |
 | One read for each expert that several rows share (`s12` with the codes) | 80 to 84 | about +1% | 157 to 165 | 279 to 299 | 2,677 to 2,707 | +0.50% / +0.32% |
 | Drafts copied from the conversation (`s13` with the codes) | 82; file edits 120 to 303 | 0%; file edits up to 2.8 times | 160 to 167 | 277 to 286 | 2,683 | +0.53% / +0.35% |
+| Only the experts in use, fixed adding order (`s20` with the codes) | 78 to 79; first token of short turns up to twice as fast | not faster | 165 to 167 | 280 to 292 | | +0.55% / +0.27% (8 requests at once) |
 
-**From 25 to about 73 tok/s for one user, nearly 3 times as fast, and about 80 with the GPTQ codes (`s19`).** Reading prompts in one pass is for follow-up turns: the first
+Reading prompts in one pass is for follow-up turns: the first
 token after 1,500 new tokens comes in 0.95 s instead of 1.28 s. Perplexity changes are on the prefill path, then the decode path,
 against the weights as shipped; blank means that step was not scored on its own.
 
@@ -119,6 +184,9 @@ against the weights as shipped; blank means that step was not scored on its own.
 - Rows measured on different days can differ by a few percent, so treat steps of 3% or less as small rather than exact.
 - `block` / `probabilistic` drafting matters most at temperature 1, where one user went from 46.9 to 52.5 tok/s.
 - The GPU clock was capped at 2,200 MHz for every row above the switch.
+
+**Correction, 2026-12-27:** for a few hours the `s11` rows here gave prefill-path figures (+0.34 to +0.37%) that were
+decode-path scores with one request at a time. The prefill path had not been scored for `s11`; the `s12` figures above are from that test.
 
 **Tried and left out**
 
@@ -158,19 +226,6 @@ Tokens a second; `s12` at temperature 0, `s13` at 0 and 1. With the default 6-bi
 Requests that force a format (JSON schema, grammar) and steps with several requests do not copy. `COPY_DRAFTS=0 deploy/serve-fast.sh start` switches
 it off. [How it was tested](docs/research/2026-12-27-copied-drafts.md).
 
-## The integer codes
-
-The dense layers' decode copies are rounded to 6 bits at start-up, with nothing to download. That is the default.
-
-4-bit and 5-bit GPTQ copies are about 10% faster for one user. **They are not published yet.** With one file of 3.9 GB
-for each Spark, `codes-rank<r>-of-4.safetensors`, in the same directory path on every Spark:
-
-```bash
-DECODE_CODES=/home/you/m5f/codes deploy/serve-fast.sh start
-```
-
-`image/opt/README.md` has the build command for the image.
-
 ## Using a switch
 
 The scripts start in ring mode, for four Sparks cabled to each other with no switch: each Spark
@@ -209,7 +264,7 @@ Image tags were called `ring-s7`, `ring-s8` and so on before 2026-12-27. They ar
   without downloading the weights.
 - `data/`: the model's `params.json` and tensor inventory at the pinned revision.
 
-## The short version
+## Why it was hard to run
 
 - The model fits easily: 240.5 GiB, about 60 GiB per Spark at tensor-parallel 4.
 - The reference engine fails on a GB10 at one point, the choice of expert kernel. The kernel
@@ -219,11 +274,11 @@ Image tags were called `ring-s7`, `ring-s8` and so on before 2026-12-27. They ar
 
 ## Credits and licence
 
-Apache-2.0 (`LICENSE`). This repo holds no weights; the model is under Mistral's licence.
+Apache-2.0 (`LICENSE`). This repo holds no weights; the model, and the codes on Hugging Face, are under Mistral's licence.
 
 It stands on other people's work, listed in `NOTICE`: the four-Spark vLLM recipe by
-`willyb23`, patches from `ericlewis/spark-nemochonk`, the NCCL ring patches from
+`willyb23`, patches from `ericlewis/spark-nemochonk`, which also had separate writing weights before us, the NCCL ring patches from
 `christopherowen/spark-ds41f`, the b12x kernels from `local-inference-lab/flashinfer`, and
 pull requests to vLLM and to Mistral's fork. What is ours: the ring and repeatability fixes
 (0101 to 0103), the latent-projection patches (0106, 0107), two fixes for 4-bit dense layers
-(0108, 0109), the two-stage head and the integer decode copies (0117, 0118), given codes, zero-skipping, in-pass state and shared expert reads (0119 to 0122), copied drafts (0123), the tool call fixes (0124, 0129, 0130), repeatable prompt reads (0127, 0128, 0131), the accuracy gate and the measurements.
+(0108, 0109), the two-stage head and the integer decode copies (0117, 0118), given codes, zero-skipping, in-pass state and shared expert reads (0119 to 0122), copied drafts (0123), the tool call fixes (0124, 0129, 0130), repeatable prompt reads (0127, 0128, 0131), rebuilding only the experts in use (0132), the fixed adding order for `humming` (0133), the accuracy gate and the measurements.
