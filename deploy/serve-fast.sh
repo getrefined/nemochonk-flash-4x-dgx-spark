@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start the gated spark-m5f:s21 production configuration across all four DGX Sparks
+# Start the gated spark-m5f:s22 production configuration across all four DGX Sparks
 # (b12x 84fa0d61, sharded 8-bit stack, bit-exact BF12+CSR target lm_head, b12x W4A8 MoE,
 # b12x SM121 CuTe-DSL GDP prefill, fused Triton GDP decode, shared-expert overlap,
 # two-stage lm_head, integer copies of the dense layers for small steps, zero-skipping and shared reads in the routed experts,
@@ -18,7 +18,7 @@ case "${1:-start}" in
   *) echo "usage: serve-fast.sh [start|stop|status]"; exit 2 ;;
 esac
 
-export IMAGE=${IMAGE:-spark-m5f:s21}
+export IMAGE=${IMAGE:-spark-m5f:s22}
 export MAX_MODEL_LEN=${MAX_MODEL_LEN:-1048576}
 export KV_GIB=${KV_GIB:-16}
 export MAX_SEQS=${MAX_SEQS:-16}
@@ -52,7 +52,14 @@ FAST_ENV+=" -e VLLM_ML5_DENSE_DECODE_BITS=${DECODE_BITS:-6} -e VLLM_ML5_DENSE_DE
 FAST_ENV+=" -e VLLM_ML5_REPEATABLE_EXPERTS=${REPEATABLE:-1} -e VLLM_ML5_ORDER_PICKS=${REPEATABLE:-1}"
 FAST_ENV+=" -e VLLM_ML5_ZERO_SKIP_ROWS=${ZERO_SKIP_ROWS:-48} -e VLLM_ML5_GDP_B12X_CHECKPOINT=${SAVE_STATE_IN_PASS:-1}"
 # 0132: prompts rebuild only the experts they use; up to SHORT_PROMPT_ROWS rows they skip the rebuild. USED_ONLY=0 or SHORT_PROMPT_ROWS=0 switches one off.
-FAST_ENV+=" -e VLLM_ML5_USED_ONLY=${USED_ONLY:-1} -e VLLM_ML5_CHUNK_ROWS=${SHORT_PROMPT_ROWS:-240}"
+FAST_ENV+=" -e VLLM_ML5_USED_ONLY=${USED_ONLY:-1} -e VLLM_ML5_CHUNK_ROWS=${SHORT_PROMPT_ROWS:-48}"
+# 0137: scores and draft picks over RoCE instead of NCCL; off by itself on a ring. ROCE_GATHER=0 switches it off.
+FAST_ENV+=" -e VLLM_ALLGATHER_B12X_ROCE=${ROCE_GATHER:-1} -e HUMMING_CACHE_DIR=/cache/humming"
+# 0138: prompts read the experts' column layout directly; layers with fewer live channels than TRIM_EXTRA get a packed extra copy. It needs REPEATABLE and ZERO_SKIP_ROWS,
+# so it goes off with them. DIRECT_PROMPT=0 switches it off (then set SHORT_PROMPT_ROWS=240, as in s21); TRIM_EXTRA=0 saves about 1.8 GiB a Spark.
+DIRECT_PROMPT=${DIRECT_PROMPT:-1}
+if [ "${REPEATABLE:-1}" != 1 ] || [ "${ZERO_SKIP_ROWS:-48}" -eq 0 ]; then DIRECT_PROMPT=0; fi
+if [ "$DIRECT_PROMPT" = 1 ]; then FAST_ENV+=" -e VLLM_ML5_DIRECT_PROMPT=1 -e VLLM_ML5_PROMPT_BLOCK=128 -e VLLM_ML5_TRIM_EXTRA=${TRIM_EXTRA:-0.51}"; fi
 # 0134 and 0135: from SHARE_ROWS rows, each Spark reads a quarter of the prompt's rows; the experts start while the Sparks add up the layer before them. 0 switches one off.
 FAST_ENV+=" -e VLLM_ML5_SP_ROWS=${SHARE_ROWS:-512} -e VLLM_ML5_EXPERTS_EARLY=${EXPERTS_EARLY:-1} -e VLLM_ML5_EXPERTS_EARLY_ROWS=1000000"
 [ "$COPY_DRAFTS" -eq 0 ] || FAST_ENV+=" -e VLLM_ML5_COPY_DRAFTS=$COPY_DRAFTS -e VLLM_ML5_COPY_MATCH=${COPY_MATCH:-16}"

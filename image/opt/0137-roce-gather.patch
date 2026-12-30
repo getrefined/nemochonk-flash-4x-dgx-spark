@@ -1,0 +1,53 @@
+# Ours, on top of 0011: the scores and draft picks are gathered over b12x's RoCE path instead of NCCL (VLLM_ALLGATHER_B12X_ROCE=1).
+# Needs every Spark to reach every other one directly, as through a switch: on a ring it switches itself off.
+--- a/vllm/distributed/device_communicators/b12x_roce_all_reduce.py
++++ b/vllm/distributed/device_communicators/b12x_roce_all_reduce.py
+@@ -33,6 +33,12 @@
+ _PIPE_BYTES = int(os.environ.get("VLLM_ALLREDUCE_B12X_ROCE_PIPE_BYTES", "0"))
+ _RING = os.environ.get("VLLM_ALLREDUCE_B12X_ROCE_RING", "0") == "1"
+ _DTYPES = (torch.bfloat16, torch.float32)
++# Last-dimension all-gathers (scores and draft picks) up to this many bytes a rank.
++# Not on a ring: there every write to the far rank is relayed.
++_GATHER = os.environ.get("VLLM_ALLGATHER_B12X_ROCE", "0") == "1" and not _RING
++_GATHER_MAX_BYTES = int(
++    os.environ.get("VLLM_ALLGATHER_B12X_ROCE_MAX_BYTES", str(16 << 20))
++)
+ 
+ 
+ class B12xRoceAllReduce:
+@@ -105,6 +111,22 @@
+         assert self.runtime is not None
+         return self.runtime.all_reduce(inp, plan=self.plan)
+ 
++    def should_gather(self, inp: torch.Tensor, dim: int) -> bool:
++        # Shape and dtype only, so that every rank decides alike.
++        if not _GATHER or self.runtime is None or inp.dim() < 2:
++            return False
++        row = inp.shape[-1] * inp.element_size()
++        return (
++            dim % inp.dim() == inp.dim() - 1
++            and inp.dtype in _DTYPES
++            and row % 16 == 0
++            and 0 < inp.numel() * inp.element_size() <= _GATHER_MAX_BYTES
++        )
++
++    def all_gather(self, inp: torch.Tensor, dim: int) -> torch.Tensor:
++        assert self.runtime is not None
++        return self.runtime.all_gather(inp.contiguous(), dim=dim % inp.dim(), plan=self.plan)
++
+     @contextmanager
+     def capture(self):
+         if self.runtime is None:
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -528,6 +528,10 @@
+         if dim == 0 and should_nccl_symm_mem_ag_rs():
+             return self._all_gather_symm_mem(input_.contiguous())
+ 
++        roce_ar_comm = self.roce_ar_comm
++        if roce_ar_comm is not None and roce_ar_comm.should_gather(input_, dim):
++            return roce_ar_comm.all_gather(input_, dim)
++
+         pynccl_comm = self.pynccl_comm
+         if pynccl_comm is None or pynccl_comm.disabled:
+             return super().all_gather(input_, dim)

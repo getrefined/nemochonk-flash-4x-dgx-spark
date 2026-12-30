@@ -1,0 +1,507 @@
+# Ours, on top of 0132: prompts read the experts' second matrix straight from the column layout that the small steps use, so nothing is rebuilt first
+# (VLLM_ML5_DIRECT_PROMPT=1 with VLLM_ML5_PROMPT_BLOCK=128). Layers whose share of live channels is below VLLM_ML5_TRIM_EXTRA get an extra packed copy of
+# the first matrix for small steps, and the scales are stored once instead of twice. The kernel label of b12x names the layout, so stored kernels cannot be mixed up.
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_phase2.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_phase2.py
+@@ -17,7 +17,9 @@
+ 
+ from cutlass.cutlass_dsl import Int32, Int64, Uint8, Uint32
+ 
++from b12x._lib.intrinsics.atomics import st_shared_u32 as _st_col_u32
+ from b12x._lib.intrinsics.memory import (
++    ld_global_nc_u32 as _ld_col_u32,
+     cp_async4_shared_global,
+     cp_async4_shared_global_zfill,
+     cp_async_bulk_g2s_mbar,
+@@ -189,6 +191,20 @@
+         use_pdl: bool = False,
+         weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+     ):
++        import os as _os
++
++        self.w2_columns = bool(
++            _os.environ.get("B12X_W2_COLUMNS") == "1"
++            and source_tile_m in (16, 32, 64, 128)
++            and deterministic_output
++            and trellis_bits is None
++            and not n64_repacked
++            and not direct_routes
++        )
++        if _os.environ.get("B12X_W2_COLUMNS") == "1" and not self.w2_columns:
++            raise RuntimeError("the experts are stored by column, but this phase 2 kernel would read tiles")
++        if self.w2_columns:
++            n256_tma_b = False
+         self.n64_repacked = bool(n64_repacked)
+         self.n64_tail = bool(n64_tail)
+         self.weight_pack = normalize_w4a8_weight_pack(weight_pack)
+@@ -520,6 +536,7 @@
+             self.use_pdl,
+             self.csf_inline,
+             self.weight_pack,
++            self.w2_columns,
+         )
+ 
+     @cute.jit
+@@ -1050,26 +1067,31 @@
+                     expert_idx * packed_output_tiles + packed_tile
+                 ) * intermediate_tiles + intermediate_slice
+                 b_word_base = Int64(b_tile) * Int64(4096)
+-                for i in cutlass.range_constexpr(
+-                    (4 * n32_chunks * 32 + self.threads_per_cta - 1)
+-                    // self.threads_per_cta
+-                ):
+-                    idx = tid + Int32(i * self.threads_per_cta)
+-                    if idx < Int32(4 * n32_chunks * 32):
+-                        lane = idx & Int32(31)
+-                        kc = idx >> Int32(5)
+-                        chunk = kc % Int32(n32_chunks)
+-                        kb = kc // Int32(n32_chunks)
+-                        src_word = (
+-                            b_word_base
+-                            + Int64(kb * 8 * 32 * 4)
+-                            + Int64((packed_n32 + chunk) * Int32(32 * 4))
+-                            + Int64(lane * Int32(4))
+-                        )
+-                        cp_async4_shared_global(
+-                            b_base + (idx << Int32(4)),
+-                            get_ptr_as_int64(down_rp, src_word),
+-                        )
++                if cutlass.const_expr(self.w2_columns):
++                    assert self.tile_n == 128 and self.threads_per_cta == 128
++                    for half in cutlass.range_constexpr(2):
++                        self._load_columns(down_rp, b_base + Int32(half * 4096), tid, expert_idx, output_tile, intermediate_slice, Int32(half), intermediate_tiles, packed_output_tiles)
++                else:
++                    for i in cutlass.range_constexpr(
++                        (4 * n32_chunks * 32 + self.threads_per_cta - 1)
++                        // self.threads_per_cta
++                    ):
++                        idx = tid + Int32(i * self.threads_per_cta)
++                        if idx < Int32(4 * n32_chunks * 32):
++                            lane = idx & Int32(31)
++                            kc = idx >> Int32(5)
++                            chunk = kc % Int32(n32_chunks)
++                            kb = kc // Int32(n32_chunks)
++                            src_word = (
++                                b_word_base
++                                + Int64(kb * 8 * 32 * 4)
++                                + Int64((packed_n32 + chunk) * Int32(32 * 4))
++                                + Int64(lane * Int32(4))
++                            )
++                            cp_async4_shared_global(
++                                b_base + (idx << Int32(4)),
++                                get_ptr_as_int64(down_rp, src_word),
++                            )
+ 
+                 if cutlass.const_expr(self.csf_inline):
+                     self._stage_n64_sfb(
+@@ -1943,6 +1965,70 @@
+                         )
+ 
+     @cute.jit
++    # every step written out: the code generator rewrites Python loops, also in functions called from its own
++    def _load_columns(self, down_rp, b_base, tid, expert_idx, output_tile, k128_slice, k_half, intermediate_tiles, packed_output_tiles):
++        # 128 threads, 8 words each: 8 neighbouring columns at one output word, turned from columns x outputs to outputs x columns.
++        g = tid >> Int32(4)
++        l16 = tid & Int32(15)
++        col_words = Int64(packed_output_tiles * Int32(32))
++        col = (Int64(expert_idx) * Int64(intermediate_tiles) + Int64(k128_slice)) * Int64(128) + Int64((k_half * Int32(8) + g) * Int32(8))
++        src = get_ptr_as_int64(down_rp, col * col_words + Int64(output_tile * Int32(16) + l16))
++        v0 = _ld_col_u32(src + Int64(0) * (col_words << Int64(2)))
++        v1 = _ld_col_u32(src + Int64(1) * (col_words << Int64(2)))
++        v2 = _ld_col_u32(src + Int64(2) * (col_words << Int64(2)))
++        v3 = _ld_col_u32(src + Int64(3) * (col_words << Int64(2)))
++        v4 = _ld_col_u32(src + Int64(4) * (col_words << Int64(2)))
++        v5 = _ld_col_u32(src + Int64(5) * (col_words << Int64(2)))
++        v6 = _ld_col_u32(src + Int64(6) * (col_words << Int64(2)))
++        v7 = _ld_col_u32(src + Int64(7) * (col_words << Int64(2)))
++        d = ((v0 >> Uint32(16)) ^ v4) & Uint32(0xFFFF)
++        v4 = v4 ^ d
++        v0 = v0 ^ (d << Uint32(16))
++        d = ((v1 >> Uint32(16)) ^ v5) & Uint32(0xFFFF)
++        v5 = v5 ^ d
++        v1 = v1 ^ (d << Uint32(16))
++        d = ((v2 >> Uint32(16)) ^ v6) & Uint32(0xFFFF)
++        v6 = v6 ^ d
++        v2 = v2 ^ (d << Uint32(16))
++        d = ((v3 >> Uint32(16)) ^ v7) & Uint32(0xFFFF)
++        v7 = v7 ^ d
++        v3 = v3 ^ (d << Uint32(16))
++        d = ((v0 >> Uint32(8)) ^ v2) & Uint32(0xFF00FF)
++        v2 = v2 ^ d
++        v0 = v0 ^ (d << Uint32(8))
++        d = ((v1 >> Uint32(8)) ^ v3) & Uint32(0xFF00FF)
++        v3 = v3 ^ d
++        v1 = v1 ^ (d << Uint32(8))
++        d = ((v4 >> Uint32(8)) ^ v6) & Uint32(0xFF00FF)
++        v6 = v6 ^ d
++        v4 = v4 ^ (d << Uint32(8))
++        d = ((v5 >> Uint32(8)) ^ v7) & Uint32(0xFF00FF)
++        v7 = v7 ^ d
++        v5 = v5 ^ (d << Uint32(8))
++        d = ((v0 >> Uint32(4)) ^ v1) & Uint32(0x0F0F0F0F)
++        v1 = v1 ^ d
++        v0 = v0 ^ (d << Uint32(4))
++        d = ((v2 >> Uint32(4)) ^ v3) & Uint32(0x0F0F0F0F)
++        v3 = v3 ^ d
++        v2 = v2 ^ (d << Uint32(4))
++        d = ((v4 >> Uint32(4)) ^ v5) & Uint32(0x0F0F0F0F)
++        v5 = v5 ^ d
++        v4 = v4 ^ (d << Uint32(4))
++        d = ((v6 >> Uint32(4)) ^ v7) & Uint32(0x0F0F0F0F)
++        v7 = v7 ^ d
++        v6 = v6 ^ (d << Uint32(4))
++        word = ((g >> Int32(2)) << Int32(9)) | ((l16 >> Int32(2)) << Int32(7)) | ((g & Int32(3)) << Int32(2)) | (l16 & Int32(3))
++        dst = b_base + (word << Int32(2))
++        _st_col_u32(dst + Int32(0), v0)
++        _st_col_u32(dst + Int32(64), v1)
++        _st_col_u32(dst + Int32(128), v2)
++        _st_col_u32(dst + Int32(192), v3)
++        _st_col_u32(dst + Int32(256), v4)
++        _st_col_u32(dst + Int32(320), v5)
++        _st_col_u32(dst + Int32(384), v6)
++        _st_col_u32(dst + Int32(448), v7)
++
++    @cute.jit
+     def _stage_slice_m128(
+         self,
+         intermediate_u32: cute.Tensor,
+@@ -2561,6 +2647,8 @@
+                                     mbar_u32,
+                                     l2_policy,
+                                 )
++                elif cutlass.const_expr(self.w2_columns):
++                    self._load_columns(down_rp, b_base, tid, expert_idx, output_tile, k128_slice, k_half, intermediate_tiles, packed_output_tiles)
+                 else:
+                     for i in cutlass.range_constexpr(
+                         (2 * n32_chunks * 32 + self.threads_per_cta - 1)
+--- a/flashinfer/experimental/b12x/moe/fused_moe/_impl.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/_impl.py
+@@ -16210,6 +16210,7 @@
+     )
+     cache_key = (
+         *(("nrv2_staged_compute_m128_v1",) if staged_m128 else ()),
++        *(("w2_columns_v1",) if is_w4a8 and os.environ.get("B12X_W2_COLUMNS") == "1" else ()),
+         str(quant_mode),
+         "dynamic",
+         int(E),
+--- a/vllm/model_executor/layers/fused_moe/b12x.py
++++ b/vllm/model_executor/layers/fused_moe/b12x.py
+@@ -82,6 +82,20 @@
+     return int(spec.shape[0])
+ 
+ 
++_PROMPT_BLOCK = int(os.environ.get("VLLM_ML5_PROMPT_BLOCK", "0"))
++_DIRECT_PROMPT = os.environ.get("VLLM_ML5_DIRECT_PROMPT", "0") == "1"
++if _DIRECT_PROMPT:
++    if _PROMPT_BLOCK != 128 or os.environ.get("VLLM_ML5_REPEATABLE_EXPERTS") != "1" or int(os.environ.get("VLLM_ML5_ZERO_SKIP_ROWS", "0")) <= 0:
++        raise RuntimeError("VLLM_ML5_DIRECT_PROMPT needs VLLM_ML5_PROMPT_BLOCK=128, VLLM_ML5_REPEATABLE_EXPERTS=1 and VLLM_ML5_ZERO_SKIP_ROWS")
++    # Each of these can make b12x pick a kernel that reads w2 as tiles, with wrong answers and no error.
++    for name in ("B12X_DYNAMIC_W4A8_MATERIALIZED", "B12X_DYNAMIC_W4A8_SHARE_INPUT", "B12X_DYNAMIC_TILE_MN", "B12X_DYNAMIC_WORK_SOURCE"):
++        if name in os.environ:
++            raise RuntimeError(f"VLLM_ML5_DIRECT_PROMPT does not work with {name}")
++    os.environ["B12X_W2_COLUMNS"] = "1"  # part of b12x's kernel label, so both kinds can share one store
++else:
++    os.environ.pop("B12X_W2_COLUMNS", None)
++
++
+ def _repeatable_options(tokens: int) -> dict[str, bool]:
+     """VLLM_ML5_REPEATABLE_EXPERTS=1: b12x adds the experts' outputs in a fixed order instead of as they
+     finish, so a repeated step gives the same bits. Steps that zero-skipping serves have their own fixed order."""
+@@ -89,7 +103,12 @@
+         return {}
+     if int(tokens) <= int(os.environ.get("VLLM_ML5_ZERO_SKIP_ROWS", "0")):
+         return {}
+-    return {"deterministic_output": True}
++    options = {"deterministic_output": True}
++    if _PROMPT_BLOCK:
++        from b12x.moe.fused_moe._tuning import MoeDecodeConfig
++
++        options["decode_config"] = MoeDecodeConfig(backend="dynamic", route_planner="internal", max_active_clusters=None, dynamic_tile_m=_PROMPT_BLOCK, dynamic_route_mode="grouped")
++    return options
+ 
+ 
+ def _b12x_moe_execution_plan(
+@@ -980,6 +999,8 @@
+     rows = int(os.environ.get("VLLM_ML5_ZERO_SKIP_ROWS", "48"))
+     ptr, num = ctypes.c_void_p, ctypes.c_int
+     lib = ctypes.CDLL(os.environ.get("VLLM_ML5_ZERO_SKIP_LIB", "/opt/spark-m5f/libzskip.so"))
++    if not hasattr(lib, "zs_version") or lib.zs_version() != 22:
++        raise RuntimeError("zero-skip: libzskip.so is from another version")
+     lib.zs_bytes.restype, lib.zs_bytes.argtypes = ctypes.c_size_t, [num, num]
+     lib.zs_sum_bytes.restype, lib.zs_sum_bytes.argtypes = ctypes.c_size_t, [num]
+     lib.zs_build.argtypes = [ptr, ptr, ptr, ptr, num, ptr]
+@@ -987,9 +1008,11 @@
+     lib.zs_mark.argtypes = [ptr, num, ptr, num, ptr]
+     lib.zs_poison.argtypes = [ptr, ctypes.c_size_t, ptr, num, ptr]
+     lib.zs_slot_bytes.restype, lib.zs_slot_bytes.argtypes = ctypes.c_size_t, [num]
+-    lib.zs_fc1.argtypes = [ptr, num, ptr, ptr, ptr, ptr, ptr, num, num, num, ptr]
+-    lib.zs_fc2.argtypes = [ptr] * 7 + [num, num, ctypes.c_float, ptr]
+-    lib.zs_run.argtypes = [ptr, ptr, ptr, ptr, num, ptr, ptr, ptr, num, num, num, ctypes.c_float, ptr]
++    lib.zs_fc1.argtypes = [ptr, num, ptr, ptr, ptr, ptr, ptr, num, num, num, ptr, ptr, ptr]
++    lib.zs_fc2.argtypes = [ptr] * 7 + [num, num, ctypes.c_float, ptr, ptr]
++    lib.zs_run.argtypes = [ptr, ptr, ptr, ptr, num, ptr, ptr, ptr, num, num, num, ctypes.c_float, ptr, ptr]
++    trim = float(os.environ.get("VLLM_ML5_TRIM_EXTRA", "0"))
++    packed: dict[int, Any] = {}  # w2 address -> trimmed w1, its scales, counts and starts, channel of each row, live bits
+     scales: dict[int, torch.Tensor] = {}  # w2 address -> scales in column order
+     twins: dict[int, Any] = {}  # w2 address -> the same package with w2 pointing at the scratch tiles
+     tiles: list[torch.Tensor] = []
+@@ -1029,6 +1052,34 @@
+                     object.__setattr__(obj, name, value)
+         return obj
+ 
++    def pack_live(w1, sf1, columns, experts):  # channels whose column in w2 is all zero do nothing: w1 is kept without their rows
++        n, tile = 1792, 256
++        live = torch.stack([((c & 0x77777777) != 0).any(1) for c in columns.view(torch.int32).reshape(experts, n, -1)])  # one expert at a time: little working memory
++        count = live.sum(1)
++        if int(count.sum()) > trim * live.numel():
++            return None
++        need(1 if w1.numel() == experts * 7 * 12 * 16384 and sf1.numel() == experts * 7 * 12 * 1024 else 0, "unexpected size of the first matrix")
++        order = torch.sort(live.logical_not().to(torch.uint8), dim=1, stable=True).indices  # live rows first, in their old order
++        height = (count + tile - 1) // tile
++        start = torch.cumsum(height, 0) - height
++        total = int(height.sum())
++        w = torch.empty(total * 12 * 16384, dtype=torch.uint8, device=w1.device)
++        s = torch.empty(total * 12 * 1024, dtype=torch.uint8, device=w1.device)
++        w_in, s_in = w1.view(torch.int32).reshape(experts, 7, 12, 4, 8, 8, 4, 4), sf1.reshape(experts, 7, 12, 8, 4, 8, 4)
++        w_out, s_out = w.view(torch.int32).reshape(total, 12, 4, 8, 8, 4, 4), s.reshape(total, 12, 8, 4, 8, 4)
++        for e in range(experts):
++            h, at = int(height[e]), int(start[e])
++            if h == 0:
++                continue
++            pick = order[e, : h * tile]
++            rows1 = w_in[e].permute(0, 3, 6, 4, 1, 2, 5).reshape(n, -1)[pick]  # tile, warp, v, r8 | kt, k, cg
++            w_out[at : at + h] = rows1.reshape(h, 8, 4, 8, 12, 4, 4).permute(0, 4, 5, 1, 3, 6, 2)
++            scale1 = s_in[e].permute(0, 2, 3, 4, 1, 5).reshape(n, -1)[pick]
++            s_out[at : at + h] = scale1.reshape(h, 8, 4, 8, 12, 4).permute(0, 4, 1, 2, 3, 5)
++        bits = (live.view(experts, n // 32, 32).long() << torch.arange(32, device=live.device)).sum(2)
++        bits = torch.where(bits >= 2**31, bits - 2**32, bits).to(torch.int32)
++        return w, s, torch.stack([count, start], 1).to(torch.int32).contiguous(), order.to(torch.int16).contiguous(), bits.contiguous(), torch.argsort(order, dim=1).to(torch.int16).contiguous()
++
+     def convert(prepared) -> int:
+         w2 = prepared.w2_fp4
+         key = w2.data_ptr()
+@@ -1040,15 +1091,18 @@
+         size = lib.zs_bytes(experts, 0)
+         if (
+             (k, n) != (1536, 1792)
++            or experts > 512
+             or w2.numel() * w2.element_size() != size
+             or (tiles and tiles[0].numel() != size)
+         ):
++            need(not _DIRECT_PROMPT, f"direct reading needs four ranks and at most 512 experts, this layer is {experts} x {k} x {n}")
+             print(f"zero-skip: left as is, {experts} x {k} x {n}", flush=True)
+             twins[key] = None
+             return key
+         with torch.inference_mode():
+             need(w2.is_contiguous() and prepared.w2_blockscale.is_contiguous(), "weights are not contiguous")
+             sfb = prepared.w2_blockscale.view(torch.uint8)
++            need(sfb.numel() == lib.zs_bytes(experts, 1), "unexpected size of the scales")
+             sf1 = prepared.w1_blockscale.view(torch.uint8)
+             need(min(int(sfb.min()), int(sf1.min())) > 0 and max(int(sfb.max()), int(sf1.max())) < 255, "a scale is 0 or 255, which the kernel does not decode")
+             if not sums:
+@@ -1060,26 +1114,43 @@
+             flat = w2.view(torch.uint8).reshape(-1)
+             err = lib.zs_build(key, prepared.w2_blockscale.data_ptr(), tiles[0].data_ptr(), own.data_ptr(), experts, stream())
+             need(err == 0, f"build failed: {err}")
++            if trim > 0:
++                w1 = prepared.w1_fp4
++                need(w1.is_contiguous() and prepared.w1_blockscale.is_contiguous(), "weights are not contiguous")
++                small = pack_live(w1.view(torch.uint8).reshape(-1), sf1.reshape(-1), tiles[0], experts)
++                if small is not None:
++                    packed[key] = small[:5]
++                    size1 = sum(sum(x.numel() * x.element_size() for x in p if x is not None) for p in packed.values())
++                    print(f"zero-skip: {int(small[2][:, 0].sum()) / (experts * n):.0%} live, trimmed copy {len(packed)}, {size1 / 2**30:.2f} GiB in all", flush=True)
+             before = flat[:: 4097].clone()
+             flat.copy_(tiles[0])
+             err = lib.zs_tile(key, tiles[0].data_ptr(), experts, None, stream())
+             need(err == 0, f"tile failed: {err}")
+             need(torch.equal(tiles[0][:: 4097], before), "rebuilt tiles differ from the original")
+-        scales[key], twins[key] = own, twin(prepared, key, tiles[0])
++            own = prepared.w2_blockscale  # the small-step kernel reads b12x's own scales; the column-order ones were only needed to build
++        scales[key], twins[key] = own, prepared if _DIRECT_PROMPT else twin(prepared, key, tiles[0])
+         if not used:  # here, so never while a graph is being recorded
+             used.append(torch.zeros(experts, dtype=torch.uint8, device=tiles[0].device))
+-        need(twins[key].w2_fp4.data_ptr() == tiles[0].data_ptr(), "the prompt package does not use the scratch tiles")
++        if _DIRECT_PROMPT:
++            tiles.clear()
++            torch.cuda.empty_cache()
++        else:
++            need(twins[key].w2_fp4.data_ptr() == tiles[0].data_ptr(), "the prompt package does not use the scratch tiles")
+         print(f"zero-skip: {len(scales)} layers in column order", flush=True)
+         return key
+ 
+     run_plan = globals()["_run_b12x_moe_plan"]
+     used_only = int(os.environ.get("VLLM_ML5_USED_ONLY", "0"))  # 1 = on, 2 = on, with junk in the skipped slots (test)
+-    print(f"zero-skip: prompts rebuild {('all experts', 'only the experts they use', 'only the experts they use, junk elsewhere')[used_only]}", flush=True)
++    if _DIRECT_PROMPT:
++        print("zero-skip: prompts read the columns directly, nothing is rebuilt", flush=True)
++    else:
++        print(f"zero-skip: prompts rebuild {('all experts', 'only the experts they use', 'only the experts they use, junk elsewhere')[used_only]}", flush=True)
+ 
+     def run(*, hidden_states, prepared, **kw):
+         key = convert(prepared)
+         small = int(hidden_states.shape[0]) <= rows
+-        if twins[key] is not None and not small:
++        need(not _DIRECT_PROMPT or small or twins[key] is not None, "this layer is not in column order, but the prompt kernel reads columns")
++        if twins[key] is not None and not small and not _DIRECT_PROMPT:
+             mask = None
+             if used_only:  # the prompt kernel only reads the experts that were picked, so only those are rebuilt
+                 ids, count = kw["topk_ids"], int(prepared.num_experts)
+@@ -1108,10 +1179,12 @@
+             if package is not None:
+                 scales.pop(package.w2_fp4.data_ptr(), None)
+                 twins.pop(package.w2_fp4.data_ptr(), None)
++                packed.pop(package.w2_fp4.data_ptr(), None)
+         load(self, layer)
+         key = self._prepared().w2_fp4.data_ptr()
+         scales.pop(key, None)
+         twins.pop(key, None)
++        packed.pop(key, None)
+ 
+     B12xExperts.process_weights_after_loading = reload
+ 
+@@ -1131,15 +1204,18 @@
+             need(ids.dtype in (torch.int32, torch.int64), "unexpected expert id type")
+             wide = int(ids.dtype != torch.int32)
+             need(ids.is_contiguous() and weights.is_contiguous() and m * topk <= 512, "expert ids are not contiguous or too many")
+-            err = lib.zs_fc1(ids.data_ptr(), wide, slots[0].data_ptr(), a.data_ptr(), kw["w1_storage"].data_ptr(),
+-                             kw["w1_scale_storage"].data_ptr(), inter.data_ptr(), m * topk, topk, experts, stream())
++            live = packed.get(key)
++            first, first_scales = (kw["w1_storage"], kw["w1_scale_storage"]) if live is None or live[0] is None else live[:2]
++            counts, channels, alive = (None, None, None) if live is None else (None if x is None else x.data_ptr() for x in live[2:5])
++            err = lib.zs_fc1(ids.data_ptr(), wide, slots[0].data_ptr(), a.data_ptr(), first.data_ptr(),
++                             first_scales.data_ptr(), inter.data_ptr(), m * topk, topk, experts, counts, channels, stream())
+             need(err == 0, f"first half failed: {err}")
+             if m >= 32:  # enough rows share an expert for sharing the second matrix as well
+                 err = lib.zs_fc2(slots[0].data_ptr(), inter.data_ptr(), key, own.data_ptr(), weights.data_ptr(),
+-                                 sums[0].data_ptr(), out.data_ptr(), m * topk, topk, float(kw["relu2_clamp_scale"]), stream())
++                                 sums[0].data_ptr(), out.data_ptr(), m * topk, topk, float(kw["relu2_clamp_scale"]), alive, stream())
+             else:
+                 err = lib.zs_run(inter.data_ptr(), key, own.data_ptr(), ids.data_ptr(), wide, weights.data_ptr(),
+-                                 sums[0].data_ptr(), out.data_ptr(), m * topk, topk, experts, float(kw["relu2_clamp_scale"]), stream())
++                                 sums[0].data_ptr(), out.data_ptr(), m * topk, topk, experts, float(kw["relu2_clamp_scale"]), alive, stream())
+             need(err == 0, f"launch failed: {err}")
+             calls[0] += 1
+ 
+--- a/vllm/model_executor/layers/fused_moe/zero_skip.cu
++++ b/vllm/model_executor/layers/fused_moe/zero_skip.cu
+@@ -26,12 +26,20 @@
+ // Blocks finish in any order. Integers add up to the same sum in every order, floats do not: so sums are 64-bit integers in units of 2^-32
+ // (range +-2^31, far beyond any output; the step is far below what BF16 keeps).
+ __device__ __forceinline__ void fixed_add(float* sum,size_t i,float v){ atomicAdd((unsigned long long*)sum+i,(unsigned long long)llrintf(v*0x1p32f)); }
+-template<class ID,int NW,int U,int P> __global__ void sparse(const float* inter,const uint8_t* W,const uint8_t* Z,const ID* ids,const float* rw,float* out,int topk,int E,float s,float is){
++// The scales stay in b12x's tiles: output o of a tile has 4 bytes, one for each of the tile's 4 groups of 32 columns. Turned here into one word a group for 4 outputs.
++template<int GP,int TH> __device__ __forceinline__ void scales(const uint8_t* Y,int g0,int tile,int t,uint32_t (*sc)[TR/4]){
++    const int k0=g0>>2,k1=(g0+GP-1)>>2;
++    for(int i=t;i<(k1-k0+1)*64;i+=TH){ const int kt=k0+(i>>6),q=i&63; const uint4 v=*(const uint4*)(Y+size_t(tile*KT+kt)*1024+q*16);
++        const uint32_t a=__byte_perm(v.x,v.y,0x5140u),b=__byte_perm(v.x,v.y,0x7362u),c=__byte_perm(v.z,v.w,0x5140u),d=__byte_perm(v.z,v.w,0x7362u);
++        const uint32_t w[4]={(a&0xFFFFu)|(c<<16),(a>>16)|(c&0xFFFF0000u),(b&0xFFFFu)|(d<<16),(b>>16)|(d&0xFFFF0000u)};
++        for(int k=0;k<4;k++){ const int g=kt*4+k-g0; if(g>=0&&g<GP) sc[g][q]=w[k]; } }
++}
++template<class ID,int NW,int U,int P> __global__ void sparse(const float* inter,const uint8_t* W,const uint8_t* Z,const ID* ids,const float* rw,float* out,int topk,int E,float s,float is,const uint32_t* alive){
+     constexpr int GP=G/P,NP=GP*32; __shared__ float act[NP]; __shared__ uint32_t mask[GP]; __shared__ int pre[GP+1]; __shared__ uint16_t list[NP]; __shared__ __align__(16) uint32_t sc[GP][TR/4]; __shared__ float red[NW][TR];
+     const int b=blockIdx.x,part=b%P,tile=(b/P)%NT,r=b/(P*NT),t=threadIdx.x,w=t>>5,l=t&31,c0=part*NP; const long long id=ids[r]; if(id<0||id>=E) return;
+     const uint8_t* X=W+size_t(id)*WB; const uint8_t* Y=Z+size_t(id)*SB;
+-    for(int i=t;i<GP*16;i+=NW*32) *(uint4*)&sc[i>>4][(i&15)*4]=*(const uint4*)(Y+size_t(c0/32+(i>>4))*K+tile*TR+(i&15)*16);
+-    for(int g=w;g<GP;g+=NW){ float x=relu2(inter[size_t(r)*N+c0+g*32+l],s,is); act[g*32+l]=x; uint32_t m=__ballot_sync(~0u,x!=0.f); if(!l) mask[g]=m; }
++    scales<GP,NW*32>(Y,c0/32,tile,t,sc);
++    for(int g=w;g<GP;g+=NW){ float x=!alive||(alive[size_t(id)*G+c0/32+g]>>l&1)?relu2(inter[size_t(r)*N+c0+g*32+l],s,is):0.f; act[g*32+l]=x; uint32_t m=__ballot_sync(~0u,x!=0.f); if(!l) mask[g]=m; }
+     __syncthreads(); if(t<=GP){ int q=0; for(int g=0;g<t;g++) q+=__popc(mask[g]); pre[t]=q; }
+     __syncthreads(); for(int g=w;g<GP;g+=NW){ uint32_t m=mask[g]; if(m>>l&1) list[pre[g]+__popc(m&((1u<<l)-1))]=g*32+l; }
+     __syncthreads(); const int T=pre[GP]; const uint8_t* C=X+size_t(c0)*COLB+tile*(TR/2)+l*4; float acc[8]={0,0,0,0,0,0,0,0};
+@@ -47,7 +55,7 @@
+     __syncthreads(); if(T) for(int i=t;i<TR;i+=NW*32){ float p=0; for(int k=0;k<NW;k++) p+=red[k][i]; fixed_add(out,size_t(r/topk)*K+tile*TR+i,p*rw[r]); }
+ }
+ // ---- one read per expert: rows that picked the same expert share it. A slot = one expert and up to MR rows; `group` fills the slots on the GPU.
+-constexpr int MR=4,KT1=K/128,NT1=N/256; constexpr size_t W1B=size_t(NT1)*KT1*16384,S1B=size_t(NT1)*KT1*1024; struct Slot{ int id,n,r[MR]; };
++constexpr int MR=4,KT1=K/128,NT1=N/256; struct Slot{ int id,n,r[MR]; };
+ template<class ID> __global__ void group(const ID* ids,Slot* slots,int rt,int E){ // counting sort by expert, cut into slots of MR; E<=512
+     __shared__ int cnt[512],base[512],sum[33]; __shared__ short rank[512],key[512]; const int t=threadIdx.x;
+     for(int i=t;i<512;i+=256) cnt[i]=0; __syncthreads();
+@@ -58,10 +66,10 @@
+     const int used=base[511]+(cnt[511]+MR-1)/MR; for(int q=t;q<rt;q+=256) if(q>=used) slots[q].n=0;
+     for(int i=t;i<rt;i+=256){ long long v=ids[i]; if(v<0||v>=E) continue; int k=rank[i],q=k/MR; Slot* o=slots+base[v]+q; o->r[k%MR]=i; if(k%MR==0){ o->id=int(v); o->n=min(MR,cnt[v]-q*MR); } }
+ }
+-template<int M,int P,int UK> __device__ __forceinline__ void first(const Slot& q,const __nv_bfloat16* a,const uint8_t* w1,const uint8_t* sf,float* inter,int topk,int nt,int part,float (*sx)[K/P]){
++template<int M,int P,int UK> __device__ __forceinline__ void first(const Slot& q,const __nv_bfloat16* a,const uint8_t* w1,const uint8_t* sf,float* inter,int topk,int nt,int part,float (*sx)[K/P],int live,size_t at,const uint16_t* map){
+     constexpr int KP=KT1/P,C=K/P; const int t=threadIdx.x,n8c=t>>5,r8=(t>>2)&7,cg=t&3;
+     for(int m=0;m<M;m++){ const uint32_t* x=(const uint32_t*)(a+size_t(q.r[m]/topk)*K+part*C); for(int i=t;i<C/2;i+=256){ uint32_t v=x[i]; sx[m][2*i]=__uint_as_float(v<<16); sx[m][2*i+1]=__uint_as_float(v&0xFFFF0000u); } }
+-    __syncthreads(); float acc[M][4]={}; const uint8_t* W=w1+size_t(q.id)*W1B; const uint8_t* F=sf+size_t(q.id)*S1B;
++    __syncthreads(); if(nt*256+n8c*32>=live) return; float acc[M][4]={}; const uint8_t* W=w1+at*KT1*16384; const uint8_t* F=sf+at*KT1*1024;
+     for(int k0=0;k0<KP;k0+=UK){ uint32_t sv[UK][4]; uint4 ww[UK][4];
+         #pragma unroll
+         for(int u=0;u<UK;u++){ const int T=nt*KT1+part*KP+k0+u; const uint8_t* f=F+size_t(T)*1024+n8c*128+r8*4;
+@@ -78,11 +86,13 @@
+                 #pragma unroll
+                 for(int m=0;m<M;m++) acc[m][v]+=s*(b[0]*x[m][0].x+b[1]*x[m][0].y+b[2]*x[m][0].z+b[3]*x[m][0].w+b[4]*x[m][1].x+b[5]*x[m][1].y+b[6]*x[m][1].z+b[7]*x[m][1].w); } } }
+     #pragma unroll
+-    for(int m=0;m<M;m++) for(int v=0;v<4;v++){ float y=acc[m][v]; y+=__shfl_xor_sync(~0u,y,1); y+=__shfl_xor_sync(~0u,y,2); if(!cg){ float* o=inter+size_t(q.r[m])*N+nt*256+n8c*32+v*8+r8; if(P==1) *o=y; else atomicAdd(o,y); } }
++    for(int m=0;m<M;m++) for(int v=0;v<4;v++){ float y=acc[m][v]; y+=__shfl_xor_sync(~0u,y,1); y+=__shfl_xor_sync(~0u,y,2); const int row=nt*256+n8c*32+v*8+r8; if(!cg&&row<live){ float* o=inter+size_t(q.r[m])*N+(map?map[row]:row); if(P==1) *o=y; else atomicAdd(o,y); } }
+ }
+-template<int P,int UK> __global__ void fc1(const Slot* slots,const __nv_bfloat16* a,const uint8_t* w1,const uint8_t* sf,float* inter,int topk){
+-    __shared__ __align__(16) float sx[MR][K/P]; const int b=blockIdx.x; const Slot q=slots[b/(NT1*P)]; if(!q.n) return; const int nt=(b/P)%NT1,part=b%P;
+-    if(q.n==1) first<1,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx); else if(q.n==2) first<2,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx); else if(q.n==3) first<3,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx); else first<4,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx);
++// cnt and maps describe a packed copy that holds only live rows: cnt[2e] = live rows, cnt[2e+1] = where expert e starts, in tile rows of 256; maps = the
++// hidden channel each packed row belongs to. alive (second matrix) = one bit a channel; a dead channel's column is all zero, so it is not read. Null = every row.
++template<int P,int UK> __global__ void fc1(const Slot* slots,const __nv_bfloat16* a,const uint8_t* w1,const uint8_t* sf,float* inter,int topk,const int* cnt,const uint16_t* maps){
++    __shared__ __align__(16) float sx[MR][K/P]; const int b=blockIdx.x; const Slot q=slots[b/(NT1*P)]; if(!q.n) return; const int nt=(b/P)%NT1,part=b%P,live=cnt?cnt[2*q.id]:N; if(nt*256>=live) return; const size_t at=cnt?size_t(cnt[2*q.id+1]):size_t(q.id)*NT1; const uint16_t* map=maps?maps+size_t(q.id)*N:nullptr;
++    if(q.n==1) first<1,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx,live,at,map); else if(q.n==2) first<2,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx,live,at,map); else if(q.n==3) first<3,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx,live,at,map); else first<4,P,UK>(q,a,w1,sf,inter,topk,nt,part,sx,live,at,map);
+ }
+ template<int M,int NW,int U,int NP,int P> __device__ __forceinline__ void second(const Slot& q,const uint8_t* C,int T,const float (*act)[NP],const uint16_t* list,const uint32_t (*sc)[TR/4],float (*red)[MR][TR],const float* rw,float* out,int topk,int tile){
+     const int t=threadIdx.x,w=t>>5,l=t&31; float acc[M][8]={};
+@@ -101,12 +111,12 @@
+     for(int m=0;m<M;m++) for(int j=0;j<8;j++) red[w][m][l*8+j]=acc[m][j];
+     __syncthreads(); if(T) for(int m=0;m<M;m++) for(int i=t;i<TR;i+=NW*32){ float p=0; for(int k=0;k<NW;k++) p+=red[k][m][i]; fixed_add(out,size_t(q.r[m]/topk)*K+tile*TR+i,p*rw[q.r[m]]); }
+ }
+-template<int NW,int U,int P> __global__ void fc2(const Slot* slots,const float* inter,const uint8_t* W,const uint8_t* Z,const float* rw,float* out,int topk,float s,float is){
++template<int NW,int U,int P> __global__ void fc2(const Slot* slots,const float* inter,const uint8_t* W,const uint8_t* Z,const float* rw,float* out,int topk,float s,float is,const uint32_t* alive){
+     constexpr int GP=G/P,NP=GP*32; __shared__ float act[MR][NP]; __shared__ uint32_t mask[GP]; __shared__ int pre[GP+1]; __shared__ uint16_t list[NP]; __shared__ __align__(16) uint32_t sc[GP][TR/4]; __shared__ float red[NW][MR][TR];
+     const int b=blockIdx.x,part=b%P,tile=(b/P)%NT,t=threadIdx.x,w=t>>5,l=t&31,c0=part*NP; const Slot q=slots[b/(P*NT)]; if(!q.n) return;
+     const uint8_t* Y=Z+size_t(q.id)*SB;
+-    for(int i=t;i<GP*16;i+=NW*32) *(uint4*)&sc[i>>4][(i&15)*4]=*(const uint4*)(Y+size_t(c0/32+(i>>4))*K+tile*TR+(i&15)*16);
+-    for(int g=w;g<GP;g+=NW){ bool any=false; for(int m=0;m<q.n;m++){ float x=relu2(inter[size_t(q.r[m])*N+c0+g*32+l],s,is); act[m][g*32+l]=x; any|=x!=0.f; } uint32_t u=__ballot_sync(~0u,any); if(!l) mask[g]=u; }
++    scales<GP,NW*32>(Y,c0/32,tile,t,sc);
++    for(int g=w;g<GP;g+=NW){ bool any=false; if(!alive||(alive[size_t(q.id)*G+c0/32+g]>>l&1)) for(int m=0;m<q.n;m++){ float x=relu2(inter[size_t(q.r[m])*N+c0+g*32+l],s,is); act[m][g*32+l]=x; any|=x!=0.f; } uint32_t u=__ballot_sync(~0u,any); if(!l) mask[g]=u; }
+     __syncthreads(); if(t<=GP){ int k=0; for(int g=0;g<t;g++) k+=__popc(mask[g]); pre[t]=k; }
+     __syncthreads(); for(int g=w;g<GP;g+=NW){ uint32_t m=mask[g]; if(m>>l&1) list[pre[g]+__popc(m&((1u<<l)-1))]=g*32+l; }
+     __syncthreads(); const int T=pre[GP]; const uint8_t* C=W+size_t(q.id)*WB+size_t(c0)*COLB+tile*(TR/2)+l*4;
+@@ -126,6 +136,14 @@
+ }
+ __global__ void finish(float* sum,uint32_t* out,int words){ // sums -> BF16 output, and clear them for the next layer
+     for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<words;i+=gridDim.x*blockDim.x){ longlong2* s=(longlong2*)sum+i; const longlong2 v=*s; out[i]=bf2(float(v.x)*0x1p-32f,float(v.y)*0x1p-32f); *s=make_longlong2(0,0); } }
++// packed copy of the first matrix -> every row in its place again, for b12x's prompt kernel; rows of dead channels become zero. back = packed row of each channel
++__global__ void unpack(const uint32_t* src,const int* cnt,const uint16_t* back,uint32_t* dst){
++    __shared__ __align__(16) uint32_t sm[4096]; const int b=blockIdx.x,kt=b%KT1,nt=(b/KT1)%NT1,e=b/(KT1*NT1),t=threadIdx.x,live=cnt[2*e]; const uint32_t* S=src+size_t(cnt[2*e+1])*KT1*4096; const uint16_t* B=back+size_t(e)*N+nt*256;
++    const int j=B[t],to=(t>>5)<<7|(t&7)<<4|((t>>3)&3),from=((j&255)>>5)<<7|(j&7)<<4|((j>>3)&3); const uint32_t* T=S+size_t((j>>8)*KT1+kt)*4096; // one thread = one row
++    for(int k=0;k<4;k++) for(int cg=0;cg<4;cg++){ const int o=k<<10|cg<<2; sm[o|to]=j<live?__ldg(T+(o|from)):0u; }
++    __syncthreads(); uint32_t* D=dst+size_t(b)*4096; for(int i=t;i<1024;i+=256) ((uint4*)D)[i]=((uint4*)sm)[i];
++}
++extern "C" int zs_unpack(const void* src,const void* cnt,const void* back,void* dst,int E,void* st){ unpack<<<E*NT1*KT1,256,0,(cudaStream_t)st>>>((const uint32_t*)src,(const int*)cnt,(const uint16_t*)back,(uint32_t*)dst); return cudaGetLastError(); }
+ extern "C" size_t zs_sum_bytes(int rt){ return size_t(rt)*K*sizeof(long long); } // at most one row a route
+ extern "C" size_t zs_bytes(int E,int scales){ return size_t(E)*(scales?SB:WB); }
+ extern "C" int zs_build(const void* w2,const void* sfb,void* W,void* S,int E,void* st){ build<<<E*NT*KT,256,0,(cudaStream_t)st>>>((const uint32_t*)w2,(const uint8_t*)sfb,(uint8_t*)W,(uint8_t*)S,0); return cudaGetLastError(); }
+@@ -134,16 +152,17 @@
+     for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<each*E;i+=size_t(gridDim.x)*blockDim.x) if(!used[i/each]) dst[i]=0x77777777u; }
+ extern "C" int zs_poison(void* dst,size_t bytes,const void* used,int E,void* st){ poison<<<4096,256,0,(cudaStream_t)st>>>((uint32_t*)dst,bytes/4/E,(const uint8_t*)used,E); return cudaGetLastError(); }
+ extern "C" int zs_tile(const void* W,void* w2,int E,const void* used,void* st){ tile<<<E*NT*KT,256,0,(cudaStream_t)st>>>((const uint8_t*)W,(uint32_t*)w2,(const uint8_t*)used); return cudaGetLastError(); }
+-extern "C" int zs_run(const void* inter,const void* W,const void* S,const void* ids,int id64,const void* rw,void* sum,void* out,int rt,int topk,int E,float s,void* st){ const int B=rt*NT*4;
+-    if(id64) sparse<int64_t,4,8,4><<<B,128,0,(cudaStream_t)st>>>((const float*)inter,(const uint8_t*)W,(const uint8_t*)S,(const int64_t*)ids,(const float*)rw,(float*)sum,topk,E,s,1.f/s);
+-    else sparse<int32_t,4,8,4><<<B,128,0,(cudaStream_t)st>>>((const float*)inter,(const uint8_t*)W,(const uint8_t*)S,(const int32_t*)ids,(const float*)rw,(float*)sum,topk,E,s,1.f/s);
++extern "C" int zs_run(const void* inter,const void* W,const void* S,const void* ids,int id64,const void* rw,void* sum,void* out,int rt,int topk,int E,float s,const void* alive,void* st){ const int B=rt*NT*4;
++    if(id64) sparse<int64_t,4,8,4><<<B,128,0,(cudaStream_t)st>>>((const float*)inter,(const uint8_t*)W,(const uint8_t*)S,(const int64_t*)ids,(const float*)rw,(float*)sum,topk,E,s,1.f/s,(const uint32_t*)alive);
++    else sparse<int32_t,4,8,4><<<B,128,0,(cudaStream_t)st>>>((const float*)inter,(const uint8_t*)W,(const uint8_t*)S,(const int32_t*)ids,(const float*)rw,(float*)sum,topk,E,s,1.f/s,(const uint32_t*)alive);
+     int words=rt/topk*K/2; finish<<<(words+255)/256,256,0,(cudaStream_t)st>>>((float*)sum,(uint32_t*)out,words); return cudaGetLastError(); }
++extern "C" int zs_version(){ return 22; } // raised whenever a call or a layout changes
+ extern "C" size_t zs_slot_bytes(int rt){ return size_t(rt)*sizeof(Slot); }
+-extern "C" int zs_fc1(const void* ids,int id64,void* slots,const void* a,const void* w1,const void* sf,void* inter,int rt,int topk,int E,void* st){ if(rt>512||E>512) return -1;
++extern "C" int zs_fc1(const void* ids,int id64,void* slots,const void* a,const void* w1,const void* sf,void* inter,int rt,int topk,int E,const void* cnt,const void* maps,void* st){ if(rt>512||E>512) return -1;
+     if(id64) group<int64_t><<<1,256,0,(cudaStream_t)st>>>((const int64_t*)ids,(Slot*)slots,rt,E); else group<int32_t><<<1,256,0,(cudaStream_t)st>>>((const int32_t*)ids,(Slot*)slots,rt,E);
+-    fc1<1,2><<<rt*NT1,256,0,(cudaStream_t)st>>>((const Slot*)slots,(const __nv_bfloat16*)a,(const uint8_t*)w1,(const uint8_t*)sf,(float*)inter,topk); return cudaGetLastError(); }
+-extern "C" int zs_fc2(const void* slots,const void* inter,const void* W,const void* S,const void* rw,void* sum,void* out,int rt,int topk,float s,void* st){
+-    fc2<4,8,4><<<rt*NT*4,128,0,(cudaStream_t)st>>>((const Slot*)slots,(const float*)inter,(const uint8_t*)W,(const uint8_t*)S,(const float*)rw,(float*)sum,topk,s,1.f/s);
++    fc1<1,2><<<rt*NT1,256,0,(cudaStream_t)st>>>((const Slot*)slots,(const __nv_bfloat16*)a,(const uint8_t*)w1,(const uint8_t*)sf,(float*)inter,topk,(const int*)cnt,(const uint16_t*)maps); return cudaGetLastError(); }
++extern "C" int zs_fc2(const void* slots,const void* inter,const void* W,const void* S,const void* rw,void* sum,void* out,int rt,int topk,float s,const void* alive,void* st){
++    fc2<4,8,4><<<rt*NT*4,128,0,(cudaStream_t)st>>>((const Slot*)slots,(const float*)inter,(const uint8_t*)W,(const uint8_t*)S,(const float*)rw,(float*)sum,topk,s,1.f/s,(const uint32_t*)alive);
+     int words=rt/topk*K/2; finish<<<(words+255)/256,256,0,(cudaStream_t)st>>>((float*)sum,(uint32_t*)out,words); return cudaGetLastError(); }
+ // ---- sparse attention's picks in a fixed order. The top-k kernels write the chosen positions as they find them, attention then adds them in that order.
+ constexpr int PICKS=2048;
