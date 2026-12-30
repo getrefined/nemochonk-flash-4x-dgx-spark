@@ -1,0 +1,273 @@
+# Ours, on top of 0134: a layer's routed experts start on the side stream as soon as the mixer has computed, beside the network step that adds up the mixer's parts
+# (VLLM_ML5_EXPERTS_EARLY=1, for steps of up to VLLM_ML5_EXPERTS_EARLY_ROWS rows). All network steps stay on the main stream, in the same order.
+# Use 1 only: 2 cannot start with recorded graphs and 3 gave no further gain; both were trials.
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -81,7 +81,10 @@
+     packed_hybrid_block_size,
+ )
+ from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
+-from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
++from vllm.models.mistral.mistral_large5.nvidia.moe import (
++    EXPERTS_EARLY,
++    MistralLatentMoE,
++)
+ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
+     LocalPrologue,
+     SPResidual,
+@@ -312,12 +315,15 @@
+                     reduce_results=not self.fuse_wide_ar,
+                 )
+ 
++        # 1: the layer does the mixer's all-reduce itself, so that the experts can start before it.
++        self.experts_early = EXPERTS_EARLY if getattr(self.mlp, "early", False) else 0
++        reduce_mixer = not self.fuse_wide_ar and self.experts_early not in (1, 3)
+         self.self_attn: MistralGDPAttention | MistralSparseMQAAttention
+         if spec.is_linear_attention:
+             self.self_attn = MistralGDPAttention(
+                 vllm_config=vllm_config,
+                 prefix=f"{prefix}.self_attn",
+-                reduce_results=not self.fuse_wide_ar,
++                reduce_results=reduce_mixer,
+             )
+         else:
+             assert topk_indices_buffer is not None, (
+@@ -329,7 +335,7 @@
+                 topk_indices_buffer=topk_indices_buffer,
+                 has_indexer=spec.has_indexer,
+                 prefix=f"{prefix}.self_attn",
+-                reduce_results=not self.fuse_wide_ar,
++                reduce_results=reduce_mixer,
+             )
+ 
+         # Populated by MistralLarge5Model to fuse this block's final write with
+@@ -430,6 +436,13 @@
+         else:
+             normed, linear_input = block_input[0]
+ 
++        early: tuple | None = None
++        if self.experts_early and gather is None:
++            router_input, down_input = block_input[1]
++            assert router_input is not None
++            if self.experts_early == 2 or (self.experts_early == 3 and router_input.shape[0] > 2048):
++                early = self.mlp.start_early(router_input, down_input, router_input)
++
+         if isinstance(self.self_attn, MistralGDPAttention):
+             assert normed is not None
+             mixer_output = self.self_attn(
+@@ -438,6 +451,15 @@
+         else:
+             mixer_output = self.self_attn(linear_input, normed_hidden_states=normed)
+ 
++        if self.experts_early in (1, 3):
++            if gather is not None:  # the caller's scatter sums the mixer
++                assert local is not None and local.local_moe, "VLLM_ML5_EXPERTS_EARLY needs the plain SP residual"
++                early = self.mlp.start_early_gathered(stored_normed(block_input[1]), num_tokens, mixer_output)
++            else:
++                if early is None:
++                    early = self.mlp.start_early(router_input, down_input, mixer_output)
++                mixer_output = tensor_model_parallel_all_reduce(mixer_output)
++
+         connection = self.attention_wide_residual
+         update = (
+             maybe_scatter_sublayer(self.self_attn, mixer_output, scatter)
+@@ -500,6 +522,7 @@
+                     down_proj_input,
+                     scatter=scatter,
+                     gather_routed=gather if use_local_moe else None,
++                    early=early,
+                 )
+                 if scatter is not None:
+                     shared_output = maybe_scatter_sublayer(
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -110,6 +110,96 @@
+     fake_impl=_ml5_shared_experts_join_fake,
+ )
+ 
++EXPERTS_EARLY = int(os.environ.get("VLLM_ML5_EXPERTS_EARLY", "0"))
++EXPERTS_EARLY_ROWS = int(os.environ.get("VLLM_ML5_EXPERTS_EARLY_ROWS", "48"))
++_EARLY_REG: dict[int, tuple["MistralLatentMoE", torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]] = {}
++_EARLY_OUT: dict[int, torch.Tensor] = {}
++
++
++class _GatheredExperts:
++    """The routed experts alone, for inputs that were scored, projected and gathered before the fork."""
++
++    def __init__(self, moe: "MistralLatentMoE") -> None:
++        self.moe = moe
++
++    def as_down_input(self, data: torch.Tensor, scale: torch.Tensor | None) -> torch.Tensor:
++        return data
++
++    def routed_partial(self, router_logits: torch.Tensor, routed_input: torch.Tensor) -> torch.Tensor:
++        return self.moe.experts(routed_input, router_logits)
++
++
++def _ml5_experts_fork(
++    router_input: torch.Tensor,
++    down_data: torch.Tensor,
++    down_scale: torch.Tensor | None,
++    dep: torch.Tensor,
++    layer_id: int,
++) -> torch.Tensor:
++    """Queue router, down-projection and routed experts on the side stream. The caller passes the same inputs
++    to the join, so their memory is not handed out again while the side stream reads it."""
++    moe, side_s, fork_ev, done_ev = _EARLY_REG[layer_id]
++    if router_input.shape[0] <= EXPERTS_EARLY_ROWS:
++        torch.cuda.current_stream(router_input.device).record_event(fork_ev)
++        side_s.wait_event(fork_ev)
++        with torch.cuda.stream(side_s):
++            out = moe.routed_partial(router_input, moe.as_down_input(down_data, down_scale))
++        side_s.record_event(done_ev)
++        _EARLY_OUT[layer_id] = out
++    return dep.new_empty(0)
++
++
++def _ml5_experts_fork_fake(
++    router_input: torch.Tensor,
++    down_data: torch.Tensor,
++    down_scale: torch.Tensor | None,
++    dep: torch.Tensor,
++    layer_id: int,
++) -> torch.Tensor:
++    return dep.new_empty(0)
++
++
++def _ml5_experts_join(
++    token: torch.Tensor,
++    router_input: torch.Tensor,
++    down_data: torch.Tensor,
++    down_scale: torch.Tensor | None,
++    after: torch.Tensor,
++    layer_id: int,
++    out_dim: int,
++) -> torch.Tensor:
++    moe, _, _, done_ev = _EARLY_REG[layer_id]
++    out = _EARLY_OUT.pop(layer_id, None)
++    if out is None:  # a larger step: the experts run here, as without the option
++        return moe.routed_partial(router_input, moe.as_down_input(down_data, down_scale))
++    torch.cuda.current_stream(router_input.device).wait_event(done_ev)
++    return out
++
++
++def _ml5_experts_join_fake(
++    token: torch.Tensor,
++    router_input: torch.Tensor,
++    down_data: torch.Tensor,
++    down_scale: torch.Tensor | None,
++    after: torch.Tensor,
++    layer_id: int,
++    out_dim: int,
++) -> torch.Tensor:
++    return router_input.new_empty((router_input.shape[0], out_dim))
++
++
++if EXPERTS_EARLY:
++    direct_register_custom_op(
++        op_name="ml5_experts_fork",
++        op_func=_ml5_experts_fork,
++        fake_impl=_ml5_experts_fork_fake,
++    )
++    direct_register_custom_op(
++        op_name="ml5_experts_join",
++        op_func=_ml5_experts_join,
++        fake_impl=_ml5_experts_join_fake,
++    )
++
+ RouterBiasSpace = Literal["logit", "score"]
+ 
+ _INT64_MIN = tl.constexpr(-(2**63))
+@@ -412,6 +502,53 @@
+                 torch.cuda.Event(enable_timing=False),
+                 torch.cuda.Event(enable_timing=False),
+             )
++        # The experts must leave their sum over the Sparks to this module: a network step belongs on the main stream.
++        self.early = bool(EXPERTS_EARLY and self._overlap_shared_experts and uses_wide_residual)
++        self.latent_size = latent_size
++        self._down_meta: tuple | None = None
++        if self.early:
++            _EARLY_REG[id(self)] = (
++                self,
++                _get_shared_expert_stream(torch.cuda.current_device()),
++                torch.cuda.Event(enable_timing=False),
++                torch.cuda.Event(enable_timing=False),
++            )
++
++            _EARLY_REG[-id(self)] = (
++                _GatheredExperts(self),
++                _get_shared_expert_stream(torch.cuda.current_device()),
++                torch.cuda.Event(enable_timing=False),
++                torch.cuda.Event(enable_timing=False),
++            )
++
++    def start_early_gathered(self, normed: torch.Tensor, rows: int, dep: torch.Tensor) -> tuple:
++        """As start_early, from this rank's rows of an SP step of `rows` rows."""
++        logits = sp_all_gather(local_router_logits(self.gate, normed))[:rows]
++        routed_input = sp_all_gather(self.routed_expert_down_proj(normed)[0])[:rows]
++        args = (logits, routed_input, None)
++        return (torch.ops.vllm.ml5_experts_fork(*args, dep, -id(self)), *args)
++
++    def as_down_input(self, data: torch.Tensor, scale: torch.Tensor | None) -> torch.Tensor | QuantizedActivation:
++        if scale is None:
++            return data
++        dtype, key = self._down_meta
++        return QuantizedActivation(data, scale, dtype, data.shape, key)
++
++    def routed_partial(self, router_input: torch.Tensor, down_proj_input: torch.Tensor | QuantizedActivation) -> torch.Tensor:
++        router_logits, _ = self.gate(router_input)
++        routed_input, _ = self.routed_expert_down_proj(down_proj_input)
++        return self.experts(routed_input, router_logits)
++
++    def start_early(
++        self, router_input: torch.Tensor, down: torch.Tensor | QuantizedActivation, dep: torch.Tensor
++    ) -> tuple:
++        if isinstance(down, QuantizedActivation):
++            assert down.data.shape == down.orig_shape, (down.data.shape, down.orig_shape)
++            self._down_meta = (down.orig_dtype, down.quant_key)
++            args = (router_input, down.data, down.scale)
++        else:
++            args = (router_input, down, None)
++        return (torch.ops.vllm.ml5_experts_fork(*args, dep, id(self)), *args)
+ 
+     def forward(
+         self,
+@@ -421,10 +558,16 @@
+         *,
+         scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
+         gather_routed: Callable[[torch.Tensor], torch.Tensor] | None = None,
++        early: tuple | None = None,
+     ) -> tuple[torch.Tensor | None, torch.Tensor]:
+         """Returns (routed, shared). With the up-projection sharded, routed is None
+         and shared holds both: reduced here, or partial for the caller to reduce."""
+-        if gather_routed is not None:
++        if early is not None:
++            after = ffn_input if isinstance(ffn_input, torch.Tensor) else ffn_input.data
++            routed_output = torch.ops.vllm.ml5_experts_join(
++                *early, after, id(self) if gather_routed is None else -id(self), self.latent_size
++            )
++        elif gather_routed is not None:
+             router_logits = local_router_logits(self.gate, router_input)
+             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+             if PLAIN_SP_ROWS:  # b12x picks the experts itself, from every row's scores; the latent goes in BF16
+@@ -436,7 +579,8 @@
+         else:
+             router_logits, _ = self.gate(router_input)
+             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+-        routed_output = self.experts(routed_input, router_logits)
++        if early is None:
++            routed_output = self.experts(routed_input, router_logits)
+         if (
+             self._overlap_shared_experts
+             and scatter is None
+--- a/vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
+@@ -509,6 +509,8 @@
+         elif layer.mlp is not None:
+             sublayers.append(("mlp", layer.mlp))
+         for what, module in sublayers:
++            if what == "self_attn" and getattr(layer, "experts_early", 0) in (1, 3):
++                continue  # the layer sums the mixer itself, so its projection gives a partial sum already
+             linear = _reducing_linear(module, f"layer {layer.layer_idx} {what}")
+             if isinstance(linear, str):
+                 raise RuntimeError(f"VLLM_ML5_SP_ROWS: {linear}")

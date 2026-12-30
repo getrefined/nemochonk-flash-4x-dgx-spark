@@ -1,0 +1,172 @@
+# Ours: steps of VLLM_ML5_SP_ROWS rows or more (512 in serve-fast.sh, 0 = off) keep one quarter of the rows' residual on each Spark, as vLLM's sequence-parallel
+# residual does on SM100, but with plain gathers and reduce-scatters, so it runs on GB10. The norms, routers and down-projections then work on a quarter of the rows.
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -25,7 +25,11 @@
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import ReplicatedLinear, RowParallelLinear
+ from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
+-from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
++from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
++    PLAIN_SP_ROWS,
++    local_router_logits,
++)
++from vllm.models.common.ops.sequence_parallel import sp_all_gather
+ from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+@@ -423,7 +427,12 @@
+         if gather_routed is not None:
+             router_logits = local_router_logits(self.gate, router_input)
+             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+-            routed_input = gather_routed(routed_input)
++            if PLAIN_SP_ROWS:  # b12x picks the experts itself, from every row's scores; the latent goes in BF16
++                rows = ffn_input.shape[0]
++                router_logits = sp_all_gather(router_logits)[:rows]
++                routed_input = sp_all_gather(routed_input)[:rows]
++            else:
++                routed_input = gather_routed(routed_input)
+         else:
+             router_logits, _ = self.gate(router_input)
+             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+@@ -449,19 +458,14 @@
+             return None, combined
+         if self._overlap_shared_experts:
+             routed_output = tensor_model_parallel_all_reduce(routed_output)
+-        if scatter is not None:
++        if scatter is not None and not self.up_sharded:
+             routed_output = scatter(routed_output)
+         routed_output = self.routed_expert_norm(routed_output)
+         routed_output, _ = self.routed_expert_up_proj(routed_output)
+         shared_output = self.shared_experts(ffn_input)
+         if self.up_sharded:
+-            if scatter is not None or gather_routed is not None:
+-                raise RuntimeError(
+-                    "VLLM_ML5_LATENT_UP_SHARD does not support the sequence-parallel "
+-                    "residual path"
+-                )
+             combined = shared_output + routed_output
+-            if self.reduce_combined:
++            if self.reduce_combined and scatter is None:  # else the caller reduce-scatters it
+                 combined = tensor_model_parallel_all_reduce(combined)
+             return None, combined
+         return routed_output, shared_output
+--- a/vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sp_residual.py
+@@ -18,6 +18,7 @@
+ """
+ 
+ import contextlib
++import os
+ from collections.abc import Callable, Generator, Sequence
+ from contextvars import ContextVar
+ from dataclasses import dataclass, replace
+@@ -70,6 +71,10 @@
+ # Fewest tokens in an SP-residual step that also runs the local prologue: MXFP8
+ # gathers and MoE routing on local rows.
+ LOCAL_PROLOGUE_MIN_TOKENS = 2048
++# VLLM_ML5_SP_ROWS=N: SP residual without the SM100 multicast kernels, for steps of N rows or more (0 = off). Plain
++# gathers and reduce-scatters, so any CUDA device can run it. VLLM_ML5_SP_FP8=1 sends sublayer inputs in MXFP8.
++PLAIN_SP_ROWS = int(os.environ.get("VLLM_ML5_SP_ROWS", "0"))
++PLAIN_SP_FP8 = os.environ.get("VLLM_ML5_SP_FP8", "0") == "1"
+ 
+ __all__ = [
+     "ROUTER_MIN_ROWS",
+@@ -131,6 +136,9 @@
+     def gather(x: torch.Tensor) -> torch.Tensor:
+         return sp_all_gather(x)[:num_tokens]
+ 
++    if PLAIN_SP_ROWS and PLAIN_SP_FP8:
++        return (lambda x: plain_gather_fp8(x, num_tokens)), sp_reduce_scatter
++
+     return gather, sp_reduce_scatter
+ 
+ 
+@@ -179,6 +187,16 @@
+     )
+ 
+ 
++def plain_gather_fp8(x: torch.Tensor, num_tokens: int) -> torch.Tensor:
++    """`x` of every rank, sent as MXFP8 and decoded to BF16 (exact: 3 mantissa bits and a power of two)."""
++    data, scale = mxfp8_e4m3_quantize(x.contiguous(), is_sf_swizzled_layout=False)
++    data = tensor_model_parallel_all_gather(data.view(torch.uint8), 0)[:num_tokens]
++    scale = tensor_model_parallel_all_gather(scale.view(torch.uint8), 0)[:num_tokens]
++    values = data.view(MXFP8_VALUE_DTYPE).to(x.dtype)
++    factor = torch.exp2(scale.to(torch.float32) - 127.0).to(x.dtype)
++    return (values.unflatten(-1, (-1, 32)) * factor.unsqueeze(-1)).flatten(-2)
++
++
+ # cuBLAS splits K in the FP32 router GEMM at M <= 384, summing in another order
+ # than at M = T: pad local shards below this row count.
+ ROUTER_MIN_ROWS = 512
+@@ -258,7 +276,7 @@
+         "hidden_size is not a multiple of 128": model.config.hidden_size % 128 != 0,
+         "not an SM100-family CUDA device": not (
+             current_platform.is_cuda()
+-            and current_platform.is_device_capability_family(100)
++            and (PLAIN_SP_ROWS > 0 or current_platform.is_device_capability_family(100))
+         ),
+     }
+     names = [name for name, hit in reasons.items() if hit]
+@@ -349,13 +367,13 @@
+             not self.enabled
+             or num_tokens <= 0
+             or num_tokens < self.min_tokens
+-            or num_tokens > self.gemm_rs.max_M
++            or (self.gemm_rs is not None and num_tokens > self.gemm_rs.max_M)
+         ):
+             return False
+         if not self._checked:
+             # MoE kernels are finalized after weight loading.
+             self._checked = True
+-            if self._local_moe_layers and any(
++            if not PLAIN_SP_ROWS and self._local_moe_layers and any(
+                 layer.mlp.experts.is_monolithic for layer in self._local_moe_layers
+             ):
+                 for layer in self._local_moe_layers:
+@@ -406,6 +424,8 @@
+ 
+     name = type(model).__name__
+     reason = unsupported_reason(vllm_config, model)
++    if PLAIN_SP_ROWS and reason is None:
++        return _make_plain_sp_residual(model, name)
+     max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+     if reason is None and max_tokens < SP_RESIDUAL_MIN_TOKENS:
+         reason = (
+@@ -473,6 +493,36 @@
+     )
+ 
+ 
++def _make_plain_sp_residual(model: Any, name: str) -> SPResidual:
++    """SP residual from plain collectives: output projections give partial sums, which are reduce-scattered."""
++    linears: list[RowParallelLinear] = []
++    runners: list[MoERunner] = []
++    for layer in model.layers[model.start_layer : model.end_layer]:
++        if getattr(layer, "fuse_wide_ar", False):
++            raise RuntimeError("VLLM_ML5_SP_ROWS needs VLLM_MISTRAL_FUSED_AR_WIDE_RESIDUAL=0")
++        sublayers: list[tuple[str, nn.Module]] = [("self_attn", layer.self_attn)]
++        if layer.spec.is_moe:
++            # The sharded up-projection leaves the shared experts' sum to MistralLatentMoE, and the latent keeps its all-reduce.
++            if not layer.mlp.up_sharded:
++                sublayers.append(("shared_experts", layer.mlp.shared_experts))
++                runners.append(layer.mlp.experts)
++        elif layer.mlp is not None:
++            sublayers.append(("mlp", layer.mlp))
++        for what, module in sublayers:
++            linear = _reducing_linear(module, f"layer {layer.layer_idx} {what}")
++            if isinstance(linear, str):
++                raise RuntimeError(f"VLLM_ML5_SP_ROWS: {linear}")
++            linears.append(linear)
++        layer.sp_residual_local_prologue = LocalPrologue(
++            mxfp8_mixer=False, mxfp8_ffn=False, local_moe=layer.spec.is_moe, min_tokens=PLAIN_SP_ROWS
++        )
++    logger.info_once(
++        "SP residual (plain) on for %s: steps of >= %d tokens, inputs gathered in %s",
++        name, PLAIN_SP_ROWS, "MXFP8" if PLAIN_SP_FP8 else "BF16",
++    )
++    return SPResidual(min_tokens=PLAIN_SP_ROWS, fused_linears=(), unfused_linears=linears, runners=runners, gemm_rs=None)
++
++
+ def _enable_local_prologue(model: Any, name: str, *, min_tokens: int) -> list[Any]:
+     """Attach each block's `LocalPrologue` and wrap custom MoE routers in
+     `LocalRouting`. Returns the layers with local MoE routing enabled."""

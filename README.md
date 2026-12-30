@@ -7,21 +7,23 @@ Mistral's weights run untuned, for about half a percent of accuracy.
 
 | Tokens a second | Untuned | **Default** | **With [our codes](#what-are-our-codes)** |
 |---|---|---|---|
-| **1 user** | 28 | **70** | **78** |
-| **4 users, total** | 76 | **155** | **165** |
-| **16 users, total** | 165 | **278** | **284** |
-| **Reading a 46K prompt** | 2,316 | **3,060** | **3,040** |
-| **Accuracy loss, reading / writing** | none | 0.55% / 0.25% | 0.55% / 0.27% |
+| **1 user** | 28 | **73** | **82** |
+| **4 users, total** | 76 | **168** | **173** |
+| **16 users, total** | 165 | **287** | **298** |
+| **Reading a 46K prompt** | 2,316 | **3,360** | **3,370** |
+| **Accuracy loss, reading / writing** | none | 0.55% / 0.25% (`s20`) | 0.55% / 0.29% |
 | **Extra download** | none | none | [15 GB](https://huggingface.co/therefineryjsy/NemoChonk-Flash-422B-A24B-Decode-Codes-4x-DGX-Spark) |
 
 - **Our codes** are optional, smaller copies of some of the weights that make writing faster: **[get them from Hugging Face](https://huggingface.co/therefineryjsy/NemoChonk-Flash-422B-A24B-Decode-Codes-4x-DGX-Spark)**.
-- **`s20` is the current version.** Follow-up turns start up to twice as fast, and at temperature 0 a request on its own gets the same answer every time ([details](#what-s20-adds)).
+- **`s21` is the current version.** It reads long prompts about 10% faster and writes about 3% faster for one user ([details](#what-s21-adds)).
+- **`s21` is tested on a switch only.** On a ring with no switch, start it with `SHARE_ROWS=0 EXPERTS_EARLY=0`, which turns its two speed changes off, or use `s20`.
 - **Do not use anything before `s19.1` for tool calls.** Older versions could garble them or never finish them ([details](#what-s19-fixes)).
 - **You need** four DGX Sparks, joined in a [ring](#start-here) with no switch or through a [switch](#using-a-switch) that supports RoCE, and Mistral's weights
   ([`mistralai/NemoChonk-Flash-422B-A24B-Preview`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)). A 100G switch works
   too: we measured writing 3 to 9% slower and prompt reading about 15% slower.
 
-Our two columns are `s20`. All measured on the same Sparks through a 200G switch, with no GPU clock limit. Accuracy loss is the rise in perplexity against Mistral's weights.
+Our two columns are `s21`, timed on freshly restarted Sparks. All measured on the same Sparks through a 200G switch, with no GPU clock limit. The default setup's accuracy was
+measured on `s20`; the full check of `s21` was done with our codes. Accuracy loss is the rise in perplexity against Mistral's weights.
 
 ## What are our codes?
 
@@ -36,7 +38,7 @@ weights take less time to read.
 | Size of each weight copy | 6 bits | 5 bits, and 4 bits in 40 of the 276 layers |
 | How they are made | Rounded when the engine starts | Made in advance with GPTQ |
 | Extra download | None | 15 GB |
-| One user | 70 tok/s | 78 tok/s |
+| One user | 73 tok/s | 82 tok/s |
 
 **Why they lose so little.** Simple rounding treats each weight on its own. GPTQ rounds them one after another and adjusts the remaining
 weights to make up for the error so far, using real inputs recorded from the model. That is how 4 and 5 bits stay close to the accuracy of 6.
@@ -67,10 +69,41 @@ The default setup only, without our codes. Tokens a second in total.
 | `s10` | 6-bit copies for writing | 66 | 134 | 252 | 2,827 |
 | `s13` | Skips zeros in the experts, copies repeated text | 74 | 154 | 288 | 2,685 |
 | `s19` | Tool call fixes, repeatable reading | 72 | 155 | 283 | 2,525 |
-| **`s20`** | **Quicker follow-up turns, repeatable writing** | **70** | **155** | **278** | **2,520** |
+| `s20` | Quicker follow-up turns, repeatable writing | 70 | 155 | 278 | 2,520 |
+| **`s21`** | **Long prompts shared out, experts start early** | **73** | **168** | **287** | **2,760** |
 
 Each figure is the middle of repeated runs; some reading figures are single runs. `s19` was timed straight after a restart of the Sparks, `s20` later in the
-day; `s19.1`, timed under the same conditions as `s20`, gave 70, 153 and 275, so `s20` does not write slower. [Every step on its own](#what-each-step-added) is further down.
+day; `s19.1`, timed under the same conditions as `s20`, gave 70, 153 and 275, so `s20` does not write slower. `s21` was timed straight after a restart; `s20`, timed in the same session, gave 71, 161, 282 and 2,522. [Every step on its own](#what-each-step-added) is further down.
+
+## What `s21` adds
+
+**Reading a long prompt is shared out** (`0134`). Between the layers, every Spark used to do the same work on every token of the prompt: norms, choosing the
+experts, making the experts' input smaller. Now each Spark does a quarter of the tokens and they exchange the results. This starts at 512 tokens in a step.
+The idea is vLLM's sequence-parallel residual, which needs kernels that a DGX Spark does not have; ours uses ordinary collectives.
+
+**The experts start early** (`0135`). A layer's experts used to wait until the Sparks had added up the result of the attention part. They now start beside that
+network step.
+
+**A rare wrong token is fixed** (`0136`, vLLM's [74688](https://github.com/vllm-project/vllm/pull/74688)). When a drafted token was rejected and rounding
+left nothing to choose from, the replacement could be a token that the model would never pick. vLLM's own test: 12 of 32 cases fail without it, none with it.
+
+| Tokens a second | `s20`, default | `s21`, default | `s20`, with codes | `s21`, with codes |
+|---|---|---|---|---|
+| 1 user | 71.0 | **72.8** | 79.9 | **82.5** |
+| 4 users, total | 161 | **168** | 169 | **173** |
+| 16 users, total | 282 | **287** | 292 | **298** |
+| Reading a 46K prompt | 3,060 | **3,360** | 3,070 | **3,370** |
+| Reading a 120K prompt (one run) | 2,520 | **2,760** | 2,540 | **2,760** |
+
+Both versions one after the other on freshly restarted Sparks, through a 200G switch. Writing: the middle of six runs, three at temperature 0 and three at 1; the
+46K prompt: three runs. The gains for 4 and 16 users are about as large as the differences between runs, so do not count on them.
+
+With the codes, `s21` passed the full accuracy check: +0.55% reading, +0.29% writing, also with 8 requests at once, no new malformed tool calls, five of five
+facts found at 30K and 120K, and 120 of 120 coding tasks. Eight short prompts gave the same tokens
+and scores as an engine without the two speed changes.
+
+**Not tested on a ring.** Both speed changes move data between all four Sparks in new ways, and we only ran them through a switch. `SHARE_ROWS=0` and
+`EXPERTS_EARLY=0` switch them off.
 
 ## What `s20` adds
 
@@ -125,7 +158,7 @@ drifted down, restart the Sparks. `s19.1` corrects a mistake in `0130` and runs 
 
 Perplexity is compared with Mistral's weights at full precision, on the reading path and on the writing path, each with a 95% interval
 inside +1%. Tool calling (128 of 130 cases against 128 on `s8`) and coding (119 to 120 of 120 tasks, run in a sandbox) show no significant
-change. Retrieval of five facts is 5 of 5 from 8K to 1M tokens (`s12`, `s13`, `s19` and `s20`: at 30K and 120K).
+change. Retrieval of five facts is 5 of 5 from 8K to 1M tokens (`s12`, `s13`, `s19`, `s20` and `s21`: at 30K and 120K).
 
 Every lossy step is scored by the accuracy gate in `tools/gate` before it is kept. Settings
 that failed it, or gained nothing, are written up too: 4-bit dense layers, 8-bit expert
@@ -175,6 +208,7 @@ The first row is the original measurement, before the host update.
 | One read for each expert that several rows share (`s12` with the codes) | 80 to 84 | about +1% | 157 to 165 | 279 to 299 | 2,677 to 2,707 | +0.50% / +0.32% |
 | Drafts copied from the conversation (`s13` with the codes) | 82; file edits 120 to 303 | 0%; file edits up to 2.8 times | 160 to 167 | 277 to 286 | 2,683 | +0.53% / +0.35% |
 | Only the experts in use, fixed adding order (`s20` with the codes) | 78 to 79; first token of short turns up to twice as fast | not faster | 165 to 167 | 280 to 292 | | +0.55% / +0.27% (8 requests at once) |
+| Long prompts shared out, experts start early (`s21` with the codes) | 82 to 83 | about +3% | 167 to 180 | 285 to 308 | 2,758 | +0.55% / +0.29% |
 
 Reading prompts in one pass is for follow-up turns: the first
 token after 1,500 new tokens comes in 0.95 s instead of 1.28 s. Perplexity changes are on the prefill path, then the decode path,
