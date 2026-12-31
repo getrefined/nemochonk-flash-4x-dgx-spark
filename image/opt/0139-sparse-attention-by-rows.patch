@@ -1,0 +1,372 @@
+# Ours, on top of 0134: when the Sparks share out a prompt, each one takes its own rows through sparse attention with every head, instead of all rows with its own heads
+# (VLLM_ML5_ROW_ATTENTION=1). Keys and values are still gathered, so every Spark keeps the whole cache; the output needs no sum. Costs 1.1 GiB a Spark for the full-head weights.
+# Steps that are recorded in a CUDA graph, and those of 48 rows or fewer a Spark, keep the old path.
+--- a/vllm/model_executor/kernels/linear/mxfp8/b12x.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/b12x.py
+@@ -243,7 +243,7 @@
+         )
+ 
+         scale_k = in_features // MXFP8_BLOCK_SIZE
+-        if _DECODE_BITS:
++        if _DECODE_BITS and not getattr(layer, "_reads_only", False):  # no integer copy for layers that never write text
+             source = getattr(layer, "decode_source", None)
+             if source is not None:
+                 source = source.data
+--- a/vllm/models/mistral/mistral_large5/nvidia/indexer.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/indexer.py
+@@ -654,6 +654,29 @@
+             skip_topk_buffer_clear=self.use_fused_fp8,
+         )
+ 
++    def write_keys(self, k: torch.Tensor) -> None:
++        assert self.use_fused_fp8
++        torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
++            k,
++            self.k_norm.weight,
++            self.k_norm.bias,
++            float(self.k_norm.eps),
++            self.k_cache.kv_cache,
++            _encode_layer_name(self.k_cache.prefix),
++            self.k_amax_floor,
++        )
++
++    def score(self, hidden_states: torch.Tensor, q: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
++        q_fp8, weights = torch.ops.vllm.mistral_large5_indexer_q_quant_scale(
++            q.reshape(-1, self.n_heads, self.head_dim),
++            weights,
++            self.n_heads_padded,
++            self.weights_scale,
++            self.q_amax_floor,
++            self.topk_indices_buffer,
++        )
++        return self.indexer_op(hidden_states, q_fp8, None, weights)
++
+     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+         q_in = self.q_input_norm(hidden_states)
+         q, _ = self.wq_b(q_in)
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -263,6 +263,9 @@
+     return name
+ 
+ 
++from .row_attention import ROW_ATTENTION, fill_full_heads, forward_rows, row_step  # noqa: E402
++
++
+ class MistralLarge5DecoderLayer(nn.Module):
+     """One fused ML5 wide-residual block: mixer (GDP or DSA) + optional FFN/MoE."""
+ 
+@@ -336,6 +339,7 @@
+                 has_indexer=spec.has_indexer,
+                 prefix=f"{prefix}.self_attn",
+                 reduce_results=reduce_mixer,
++                row_attention=True,
+             )
+ 
+         # Populated by MistralLarge5Model to fuse this block's final write with
+@@ -424,7 +428,12 @@
+ 
+         normed: torch.Tensor | None
+         linear_input: torch.Tensor | QuantizedActivation
+-        if gather is not None:
++        by_rows: tuple | None = None
++        if gather is not None and ROW_ATTENTION:
++            by_rows = row_step(self.self_attn, stored_normed(block_input[0]).shape[0], num_tokens)
++        if by_rows is not None:
++            normed = linear_input = stored_normed(block_input[0])
++        elif gather is not None:
+             normed_mixer = stored_normed(block_input[0])
+             if local is not None and local.mxfp8_mixer:
+                 normed = None
+@@ -443,7 +452,9 @@
+             if self.experts_early == 2 or (self.experts_early == 3 and router_input.shape[0] > 2048):
+                 early = self.mlp.start_early(router_input, down_input, router_input)
+ 
+-        if isinstance(self.self_attn, MistralGDPAttention):
++        if by_rows is not None:
++            mixer_output = forward_rows(self.self_attn, normed, num_tokens, by_rows)
++        elif isinstance(self.self_attn, MistralGDPAttention):
+             assert normed is not None
+             mixer_output = self.self_attn(
+                 positions, normed, qkv_gate_input=linear_input
+@@ -463,7 +474,7 @@
+         connection = self.attention_wide_residual
+         update = (
+             maybe_scatter_sublayer(self.self_attn, mixer_output, scatter)
+-            if scatter is not None
++            if scatter is not None and by_rows is None
+             else mixer_output
+         )
+         extra_update: torch.Tensor | None = None
+@@ -1013,10 +1024,11 @@
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         loader = AutoWeightsLoader(self)
+-        return loader.load_weights(
++        loaded = loader.load_weights(
+             self._prepare_weights(weights),
+             mapper=self._packed_weights_mapper(),
+         )
++        return loaded | fill_full_heads(self) if ROW_ATTENTION else loaded
+ 
+ 
+ @MULTIMODAL_REGISTRY.register_processor(
+--- a/vllm/models/mistral/mistral_large5/nvidia/row_attention.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/row_attention.py
+@@ -0,0 +1,219 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Sparse attention by rows in row-shared (SP residual) steps.
++
++VLLM_ML5_ROW_ATTENTION=1: each rank takes its own rows through the whole mixer with
++every head, instead of all rows with its own heads. Keys, values and index keys are
++gathered, so every rank still writes the whole of both caches. The output is finished
++rows: nothing to sum over the ranks."""
++
++import os
++from dataclasses import replace
++from typing import Any
++
++import torch
++import torch.nn.functional as F
++from torch import nn
++
++from vllm.config import CUDAGraphMode
++from vllm.distributed import (
++    get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
++    tensor_model_parallel_all_gather,
++)
++from vllm.forward_context import get_forward_context
++from vllm.logger import init_logger
++from vllm.model_executor.layers.linear import ReplicatedLinear
++from vllm.model_executor.layers.quantization.modelopt import build_linear_method
++from vllm.models.common.ops.sequence_parallel import sp_all_gather
++
++logger = init_logger(__name__)
++ROW_ATTENTION = os.environ.get("VLLM_ML5_ROW_ATTENTION", "0") == "1"
++
++
++class _PlainQuant:
++    """The model's quant config without the integer decode copies: these layers never write text."""
++
++    def __init__(self, config: Any) -> None:
++        self._config = config
++
++    def __getattr__(self, name: str) -> Any:
++        return getattr(self._config, name)
++
++    def get_quant_method(self, layer: nn.Module, prefix: str) -> Any:
++        if self._config.mxfp8_linears:
++            return build_linear_method(self._config, "MXFP8", prefix)
++        return self._config.get_quant_method(layer, prefix)
++
++
++class FullHeads(nn.Module):
++    """The mixer's input and output projections for every head."""
++
++    def __init__(self, *, hidden_size: int, q_size: int, kv_size: int, v_size: int, quant_config: Any, prefix: str) -> None:
++        super().__init__()
++        quant = _PlainQuant(quant_config)
++        self.split = [q_size, kv_size, v_size]
++        self.qkv = ReplicatedLinear(hidden_size, sum(self.split), bias=False, quant_config=quant, prefix=f"{prefix}.qkv_proj")
++        self.o = ReplicatedLinear(q_size, hidden_size, bias=False, quant_config=quant, prefix=f"{prefix}.o_proj")
++        self.qkv._reads_only = self.o._reads_only = True
++
++    @torch.no_grad()
++    def fill(self, qkv: nn.Module, o: nn.Module, q_local: int) -> None:
++        """From the ranks' shares, before the kernels prepare the weights."""
++        for name, full in self.qkv.named_parameters():
++            part = getattr(qkv, name).data
++            raw = part.view(torch.uint8) if part.dtype.itemsize == 1 else part
++            q = tensor_model_parallel_all_gather(raw[:q_local].contiguous().cuda(), 0)
++            new = torch.cat([q, raw[q_local:].cuda()])
++            assert new.shape == full.shape, (name, new.shape, full.shape)
++            full.data.copy_(new.view(full.dtype) if part.dtype.itemsize == 1 else new)
++        for name, full in self.o.named_parameters():
++            part = getattr(o, name).data
++            raw = part.view(torch.uint8) if part.dtype.itemsize == 1 else part
++            new = tensor_model_parallel_all_gather(raw.contiguous().cuda(), 1).contiguous()
++            assert new.shape == full.shape, (name, new.shape, full.shape)
++            full.data.copy_(new.view(full.dtype) if part.dtype.itemsize == 1 else new)
++
++
++def fill_full_heads(root: nn.Module) -> set[str]:
++    """Fill every FullHeads under `root`; returns the parameter names it set."""
++    names: set[str] = set()
++    for name, module in root.named_modules():
++        full = getattr(module, "full_heads", None)
++        if isinstance(full, FullHeads):
++            full.fill(module.qkv_proj, module.o_proj, module.q_size)
++            names.update(f"{name}.full_heads.{leaf}" for leaf, _ in full.named_parameters())
++    if names:
++        logger.info("Sparse attention by rows: %d full-head weights filled", len(names))
++    return names
++
++
++def _cut_indexer(meta: Any, lo: int, hi: int) -> Any:
++    prefill = meta.prefill
++    if prefill is not None:
++        chunks, gathered = [], True
++        for chunk in prefill.chunks:
++            if not chunk.skip_kv_gather:
++                gathered = False  # this chunk brings new keys; whoever is kept first must fetch them
++            start, end = max(chunk.token_start, lo), min(chunk.token_end, hi)
++            if start >= end:
++                continue
++            rows = slice(start - chunk.token_start, end - chunk.token_start)
++            chunks.append(
++                replace(
++                    chunk,
++                    token_start=start - lo,
++                    token_end=end - lo,
++                    cu_seqlen_ks=chunk.cu_seqlen_ks[rows],
++                    cu_seqlen_ke=chunk.cu_seqlen_ke[rows],
++                    skip_kv_gather=gathered,
++                )
++            )
++            gathered = True
++        prefill = replace(prefill, chunks=chunks)
++    if lo == 0:
++        return replace(meta, prefill=prefill)
++    return replace(meta, prefill=prefill, decode=None, num_decodes=0, num_decode_tokens=0)
++
++
++def _cut_attention(meta: Any, lo: int, hi: int) -> Any:
++    """`meta` for rows lo..hi. Which rows take the FP8 kernel and which the BF16 workspace stays as
++    decided for the whole step."""
++    prefill = meta.prefill
++    if prefill is not None:
++        chunks = []
++        for chunk in prefill.chunks:
++            start, end = max(chunk.tokens.start, lo), min(chunk.tokens.stop, hi)
++            if start < end:
++                chunks.append(replace(chunk, tokens=slice(start - lo, end - lo), rows=None))
++        prefill = replace(prefill, request_ids=prefill.request_ids[lo:hi], chunks=chunks)
++    return replace(
++        meta,
++        num_actual_tokens=hi - lo,
++        token_to_req=meta.token_to_req[lo:hi],
++        num_fp8_tokens=min(max(meta.num_fp8_tokens - lo, 0), hi - lo),
++        prefill=prefill,
++    )
++
++
++def _cached_cut(meta: Any, cut: Any, lo: int, hi: int) -> Any:
++    """One cut per step: the layers share a step's metadata."""
++    cached = getattr(meta, "_row_cut", None)
++    if cached is None or cached[0] != (lo, hi):
++        cached = ((lo, hi), cut(meta, lo, hi))
++        meta._row_cut = cached
++    return cached[1]
++
++
++def row_step(mixer: nn.Module, rows: int, num_tokens: int) -> tuple | None:
++    """(lo, hi, indexer metadata, attention metadata) for this rank, or None for the usual path.
++    The answer rests on metadata that is the same on every rank."""
++    full = getattr(mixer, "full_heads", None)
++    if full is None or mixer.indexer is None:
++        return None
++    context = get_forward_context().attn_metadata
++    if not isinstance(context, dict):
++        return None
++    index_name, attn_name = mixer.indexer.k_cache.prefix, mixer.attn.layer_name
++    index_meta, attn_meta = context[index_name], context[attn_name]
++    world = get_tensor_model_parallel_world_size()
++    actual = attn_meta.num_actual_tokens
++    prefill = index_meta.prefill
++    refused = {
++        # A recorded step replays its kernels with the addresses of the recording: this step's row plan would never reach them.
++        "recorded in a CUDA graph": get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
++        or torch.cuda.is_current_stream_capturing(),
++        "48 rows or fewer a rank": rows <= 48,  # the scorer's projections would take their integer decode copies
++        "context parallelism": mixer.attn.impl.dcp_world_size > 1,
++        "too many rows that write": index_meta.num_decode_tokens > rows,
++        "no prompt rows": prefill is None,
++        "rows already shared out": prefill is not None
++        and (prefill.shardq_gather_indices is not None or any(c.pcp_deinterleave_idx is not None for c in prefill.chunks)),
++        "a rank without rows": actual <= rows * (world - 1),
++        "row counts differ": actual > num_tokens,
++    }
++    for reason, hit in refused.items():
++        if hit:
++            logger.info_once("Sparse attention by rows: a step kept the old path (%s)", reason)
++            return None
++    lo = rows * get_tensor_model_parallel_rank()
++    hi = min(lo + rows, actual)
++    return lo, hi, _cached_cut(index_meta, _cut_indexer, lo, hi), _cached_cut(attn_meta, _cut_attention, lo, hi)
++
++
++def forward_rows(mixer: nn.Module, normed: torch.Tensor, num_tokens: int, step: tuple) -> torch.Tensor:
++    """This rank's finished rows of the mixer's output (`normed`: this rank's rows)."""
++    lo, hi, index_cut, attn_cut = step
++    rows, own = normed.shape[0], hi - lo
++    logger.info_once("Sparse attention by rows: in use")
++    full, indexer, attn = mixer.full_heads, mixer.indexer, mixer.attn
++    qkv, _ = full.qkv(normed)
++    query, key, value = qkv.split(full.split, dim=-1)
++    iq, _ = indexer.wq_b(indexer.q_input_norm(normed))
++    ikw, _ = indexer.wk_weights_proj(normed)
++    ik, weights = ikw.split([indexer.head_dim, indexer.n_heads], dim=-1)
++
++    packed = sp_all_gather(torch.cat([key, value, ik.to(key.dtype)], dim=-1))[:num_tokens]
++    all_k, all_v, all_ik = packed.split([key.shape[-1], value.shape[-1], indexer.head_dim], dim=-1)
++
++    context = get_forward_context().attn_metadata
++    index_name, attn_name = indexer.k_cache.prefix, attn.layer_name
++    index_meta, attn_meta = context[index_name], context[attn_name]
++    indexer.write_keys(all_ik)
++    used = attn_meta.slot_mapping.shape[0]
++    attn.impl.do_kv_cache_update(
++        attn,
++        all_k[:used].reshape(used, 1, -1),
++        all_v[:used].reshape(used, 1, -1),
++        attn.kv_cache,
++        attn_meta.slot_mapping,
++    )
++    try:
++        context[index_name], context[attn_name] = index_cut, attn_cut
++        indexer.score(normed[:own], iq[:own], weights[:own])
++        query = query[:own].reshape(own, -1, mixer.head_dim)
++        out = torch.empty_like(query)
++        attn.impl.forward(attn, query, None, None, attn.kv_cache, attn_cut, out)
++    finally:
++        context[index_name], context[attn_name] = index_meta, attn_meta
++    output, _ = full.o(out.reshape(own, -1))
++    return output if own == rows else F.pad(output, (0, 0, 0, rows - own))
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+@@ -715,6 +715,9 @@
+     register_backend("MISTRAL_SPARSE_MQA")(MistralSparseMQABackend)
+ 
+ 
++from .row_attention import ROW_ATTENTION, FullHeads  # noqa: E402
++
++
+ class MistralSparseMQAAttention(nn.Module):
+     """Sparse MQA (DSA) attention layer for Mistral Large 5 (NoPE)."""
+ 
+@@ -727,6 +730,7 @@
+         topk_indices_buffer: torch.Tensor,
+         prefix: str,
+         reduce_results: bool = True,
++        row_attention: bool = False,
+     ) -> None:
+         super().__init__()
+         quant_config = vllm_config.quant_config
+@@ -792,6 +796,16 @@
+         self.attn.register_buffer(
+             "topk_indices_buffer", topk_indices_buffer, persistent=False
+         )
++        self.full_heads = None
++        if ROW_ATTENTION and row_attention and self.indexer is not None and self.indexer.use_fused_fp8:
++            self.full_heads = FullHeads(
++                hidden_size=hidden_size,
++                q_size=total_num_heads * head_dim,
++                kv_size=self.kv_size,
++                v_size=self.v_size,
++                quant_config=quant_config,
++                prefix=prefix,
++            )
+ 
+     def forward(
+         self,

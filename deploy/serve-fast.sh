@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start the gated spark-m5f:s22 production configuration across all four DGX Sparks
+# Start the gated spark-m5f:s23 production configuration across all four DGX Sparks
 # (b12x 84fa0d61, sharded 8-bit stack, bit-exact BF12+CSR target lm_head, b12x W4A8 MoE,
 # b12x SM121 CuTe-DSL GDP prefill, fused Triton GDP decode, shared-expert overlap,
 # two-stage lm_head, integer copies of the dense layers for small steps, zero-skipping and shared reads in the routed experts,
@@ -18,7 +18,7 @@ case "${1:-start}" in
   *) echo "usage: serve-fast.sh [start|stop|status]"; exit 2 ;;
 esac
 
-export IMAGE=${IMAGE:-spark-m5f:s22}
+export IMAGE=${IMAGE:-spark-m5f:s23}
 export MAX_MODEL_LEN=${MAX_MODEL_LEN:-1048576}
 export KV_GIB=${KV_GIB:-16}
 export MAX_SEQS=${MAX_SEQS:-16}
@@ -62,6 +62,10 @@ if [ "${REPEATABLE:-1}" != 1 ] || [ "${ZERO_SKIP_ROWS:-48}" -eq 0 ]; then DIRECT
 if [ "$DIRECT_PROMPT" = 1 ]; then FAST_ENV+=" -e VLLM_ML5_DIRECT_PROMPT=1 -e VLLM_ML5_PROMPT_BLOCK=128 -e VLLM_ML5_TRIM_EXTRA=${TRIM_EXTRA:-0.51}"; fi
 # 0134 and 0135: from SHARE_ROWS rows, each Spark reads a quarter of the prompt's rows; the experts start while the Sparks add up the layer before them. 0 switches one off.
 FAST_ENV+=" -e VLLM_ML5_SP_ROWS=${SHARE_ROWS:-512} -e VLLM_ML5_EXPERTS_EARLY=${EXPERTS_EARLY:-1} -e VLLM_ML5_EXPERTS_EARLY_ROWS=1000000"
+# 0139: in shared-out prompts, each Spark takes its own rows through sparse attention (1.1 GiB a Spark). It needs SHARE_ROWS. ROW_ATTENTION=0 switches it off.
+[ "${SHARE_ROWS:-512}" -eq 0 ] || FAST_ENV+=" -e VLLM_ML5_ROW_ATTENTION=${ROW_ATTENTION:-1}"
+# 0140: one kernel for the experts in steps of up to 48 rows (about 0.6 GiB or more a Spark). It needs ZERO_SKIP_ROWS. ONE_KERNEL=0 switches it off.
+[ "${ZERO_SKIP_ROWS:-48}" -eq 0 ] || FAST_ENV+=" -e VLLM_ML5_ONE_KERNEL=${ONE_KERNEL:-1}"
 [ "$COPY_DRAFTS" -eq 0 ] || FAST_ENV+=" -e VLLM_ML5_COPY_DRAFTS=$COPY_DRAFTS -e VLLM_ML5_COPY_MATCH=${COPY_MATCH:-16}"
 # 0129 and 0130, for tool calls and JSON output; 0 switches one off.
 FAST_ENV+=" -e VLLM_GRAMMAR_MAX_BLANKS=${MAX_BLANKS:-16} -e VLLM_QUOTE_TWINS=${QUOTE_TWINS:-0.01}"

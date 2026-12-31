@@ -1,0 +1,534 @@
+# Ours, on top of 0138: in steps of up to 48 rows one kernel does the whole of a layer's routed experts, where four ran before (VLLM_ML5_ONE_KERNEL=1).
+# Both halves of an expert overlap, and nothing waits for a grouping or a finishing pass. Costs about 14 MiB a layer for packed scales, and 64 MiB of working space.
+--- a/vllm/model_executor/layers/fused_moe/b12x.py
++++ b/vllm/model_executor/layers/fused_moe/b12x.py
+@@ -1012,6 +1012,16 @@
+     lib.zs_fc2.argtypes = [ptr] * 7 + [num, num, ctypes.c_float, ptr, ptr]
+     lib.zs_run.argtypes = [ptr, ptr, ptr, ptr, num, ptr, ptr, ptr, num, num, num, ctypes.c_float, ptr, ptr]
+     trim = float(os.environ.get("VLLM_ML5_TRIM_EXTRA", "0"))
++    one = None  # one kernel for the whole of a small step, in place of zs_fc1 and zs_run / zs_fc2
++    if os.environ.get("VLLM_ML5_ONE_KERNEL", "0") == "1":
++        one = ctypes.CDLL("/opt/spark-m5f/libonekernel.so")
++        one.ex_extra_bytes.restype, one.ex_extra_bytes.argtypes = ctypes.c_size_t, [num]
++        one.ex_prepare.argtypes = [ptr, ptr, num, ptr]
++        one.ex_run.argtypes = [ptr] * 6 + [num, num, num, ctypes.c_float, ptr]
++        print("one-kernel: on", flush=True)
++    ones: dict[int, Any] = {}  # w2 address -> the addresses it reads, and the tensors behind them
++    board: list[torch.Tensor] = []  # its sums and counters, always left at zero
++    told: list[int] = []
+     packed: dict[int, Any] = {}  # w2 address -> trimmed w1, its scales, counts and starts, channel of each row, live bits
+     scales: dict[int, torch.Tensor] = {}  # w2 address -> scales in column order
+     twins: dict[int, Any] = {}  # w2 address -> the same package with w2 pointing at the scratch tiles
+@@ -1129,6 +1139,20 @@
+             need(torch.equal(tiles[0][:: 4097], before), "rebuilt tiles differ from the original")
+             own = prepared.w2_blockscale  # the small-step kernel reads b12x's own scales; the column-order ones were only needed to build
+         scales[key], twins[key] = own, prepared if _DIRECT_PROMPT else twin(prepared, key, tiles[0])
++        if one is not None:
++            live = packed.get(key)
++            first = (prepared.w1_fp4, prepared.w1_blockscale) if live is None or live[0] is None else live[:2]
++            need(first[0].is_contiguous() and first[1].is_contiguous(), "weights are not contiguous")
++            maps = (None, None, None) if live is None else live[2:5]
++            extra = torch.zeros(one.ex_extra_bytes(experts), dtype=torch.uint8, device=w2.device)
++            at = [None if x is None else x.data_ptr() for x in (*first, w2, own, *maps, extra)]
++            layer = (ptr * 8)(*at)
++            err = one.ex_prepare(ctypes.addressof(layer), extra.data_ptr(), experts, stream())
++            need(err == 0, f"one-kernel: prepare failed: {err}")
++            ones[key] = (layer, first, own, maps, extra)
++            if not board:
++                board.append(torch.zeros(64 << 20, dtype=torch.uint8, device=w2.device))
++            print(f"one-kernel: {len(ones)} layers, {len(ones) * extra.numel() / 2**30:.2f} GiB", flush=True)
+         if not used:  # here, so never while a graph is being recorded
+             used.append(torch.zeros(experts, dtype=torch.uint8, device=tiles[0].device))
+         if _DIRECT_PROMPT:
+@@ -1180,11 +1204,13 @@
+                 scales.pop(package.w2_fp4.data_ptr(), None)
+                 twins.pop(package.w2_fp4.data_ptr(), None)
+                 packed.pop(package.w2_fp4.data_ptr(), None)
++                ones.pop(package.w2_fp4.data_ptr(), None)
+         load(self, layer)
+         key = self._prepared().w2_fp4.data_ptr()
+         scales.pop(key, None)
+         twins.pop(key, None)
+         packed.pop(key, None)
++        ones.pop(key, None)
+ 
+     B12xExperts.process_weights_after_loading = reload
+ 
+@@ -1204,6 +1230,15 @@
+             need(ids.dtype in (torch.int32, torch.int64), "unexpected expert id type")
+             wide = int(ids.dtype != torch.int32)
+             need(ids.is_contiguous() and weights.is_contiguous() and m * topk <= 512, "expert ids are not contiguous or too many")
++            if key in ones and not told:
++                told.append(1)
++                print(f"one-kernel: {'NOT used, expert ids are 64-bit' if wide else 'in use'}", flush=True)
++            if key in ones and not wide:
++                err = one.ex_run(ctypes.addressof(ones[key][0]), ids.data_ptr(), weights.data_ptr(), a.data_ptr(), out.data_ptr(),
++                                 board[0].data_ptr(), m, topk, experts, float(kw["relu2_clamp_scale"]), stream())
++                need(err == 0, f"one-kernel: launch failed: {err}")
++                calls[0] += 1
++                return
+             live = packed.get(key)
+             first, first_scales = (kw["w1_storage"], kw["w1_scale_storage"]) if live is None or live[0] is None else live[:2]
+             counts, channels, alive = (None, None, None) if live is None else (None if x is None else x.data_ptr() for x in live[2:5])
+--- /dev/null
++++ b/vllm/model_executor/layers/fused_moe/one_kernel.cu
+@@ -0,0 +1,459 @@
++// one_kernel.cu : with a gamble for steps of up to 4 rows (see `small_step`). The routed experts of one layer for a step of up to 48 rows, in ONE kernel (the baseline needs four).
++// Unit of work, a job: one tile row of one expert = 256 hidden channels, for one or two rows of the step that picked the expert (up to four in steps of more than 4 rows).
++// A block reads the tile row of the first matrix, applies relu2, reads just the active columns of the second matrix and adds its share to the output rows.
++// So the two halves overlap over the whole step, and nothing waits for a grouping pass, for the last block of the first half or for a finishing pass:
++// whoever adds the last share to a word of the output also writes it.
++// `extra` (14 MiB a layer) holds the scales of both matrices in little more than 1 bit instead of 8, and one bit for every channel that can ever matter.
++// An id that is no expert (filler rows hold -1 or garbage) adds nothing: see `absent`.
++// What becomes an address inside shared memory is checked: ids and job numbers in the step itself, the lists in `extra`, `cnt` and `maps` once in ex_prepare, for every expert (see `inspect`). Those must
++// not change afterwards. `scratch` has to be zero at the start, and nobody else may leave anything in the parts used here (see ex_run; baseline.cu does not): the results would be wrong, but no address.
++// Build: nvcc -O3 -arch=sm_121 -std=c++17 -shared -Xcompiler -fPIC -cudart shared one_kernel.cu -o libonekernel.so
++// Never with -use_fast_math or -ftz=true: the weights are decoded as floats so small that some are subnormal (see `dec8`), and those would become zero.
++#if __CUDA_FTZ+0
++#error "this file needs subnormal floats: build it without -ftz=true and -use_fast_math"
++#endif
++// For tests: with -DEX_CHECK every index into shared memory that depends on data is checked on the GPU. A bad one stops the program and names the line, where a plain build gives "Out Of Range Address".
++#ifdef EX_CHECK
++#include <cassert>
++#define CHECK(x) assert(x)
++#else
++#define CHECK(x) ((void)0)
++#endif
++#include <cstdint>
++#include <vector>
++#include <cuda_runtime.h>
++#include <cuda_fp16.h>
++#include <cuda_bf16.h>
++constexpr int K=1536,N=1792,G=N/32,NT1=N/256,KT1=K/128,KT=N/128; constexpr size_t COLB=K/2,WB=size_t(N)*COLB,SB=size_t(G)*K;
++
++// ---- `extra`, per expert. A chunk = 12,288 scales: a tile row of the first matrix (256 rows x 48 groups of columns) or 8 groups of columns of the second (x 1536 outputs).
++// Scale exponent = base of its row (4 bits above a low) + offset of its group + 0..3. A plane holds one bit a scale: 1 or 2. The few that are 0 or 3 are the exceptions; they are listed.
++// Where even that does not fit (all 4 or 8 scales a thread takes at once are marked as exceptions), or a chunk has no plane, the step reads the real scales.
++constexpr int CH=12288,PB=CH/8,RAW=255,WILD=254,XB=28672,XFIX=2336; // PB = bytes of a plane. WILD: scales that only the slow code can take (see `plain`)
++struct Extra{ uint16_t at[2][8]; uint8_t slot[2][8],low[8]; // for each chunk of either matrix: where its list starts (bytes from here), which plane is its own; lows: 7 of the first matrix, 1 of the second
++    uint8_t off2[G]; uint32_t live[G],off1[NT1][KT1],base1[N/8],base2[K/8]; uint8_t pool[XB-XFIX]; }; // pool = planes, then lists
++static_assert(sizeof(Extra)==XB,"14 MiB a layer"); constexpr int HEAD=14; // words of at, slot and low
++
++// ---- numbers
++__device__ __forceinline__ uint32_t prmt(uint32_t a,uint32_t b,uint32_t c){ uint32_t r; asm("prmt.b32 %0, %1, %2, %3;":"=r"(r):"r"(a),"r"(b),"r"(c)); return r; } // selector bit 3 = repeat the byte's sign
++__device__ __forceinline__ uint32_t pick(uint32_t a,uint32_t b,uint32_t m){ uint32_t r; asm("lop3.b32 %0, %1, %2, %3, 0xE4;":"=r"(r):"r"(a),"r"(b),"r"(m)); return r; } // bit by bit: m ? a : b
++__device__ __forceinline__ uint32_t both(uint32_t a,uint32_t m,uint32_t o){ uint32_t r; asm("lop3.b32 %0, %1, %2, %3, 0xEA;":"=r"(r):"r"(a),"r"(m),"r"(o)); return r; } // (a&m)|o
++// Eight 4-bit weights (sign, 2 exponent bits, 1 mantissa bit) as floats, each times 2^-126. At that size a float's exponent field holds the weight's own exponent bits, so 0 and 0.5 come out
++// right by themselves (0.5 as a subnormal, which costs nothing), and either half of a weight decides one byte: sign and upper exponent bit the highest, the other two the one below it.
++__device__ __forceinline__ void dec8(uint32_t q,float* o){
++    const uint32_t A=0x81800100u,B=0xC0804000u,e=both(pick(q,q<<2,0x03030303u),0x33333333u,0x04040404u),d=both(pick(q,q>>6,0x30303030u),0x33333333u,0x40404040u); // places in the two tables, for the even and for the odd weights
++    const uint32_t v=prmt(A,B,e),w=prmt(A,B,e>>16),x=prmt(A,B,d),y=prmt(A,B,d>>16); // two weights each
++    o[0]=__uint_as_float(v<<16); o[2]=__uint_as_float(v&0xFFFF0000u); o[4]=__uint_as_float(w<<16); o[6]=__uint_as_float(w&0xFFFF0000u);
++    o[1]=__uint_as_float(prmt(x,0u,0x0144u)); o[3]=__uint_as_float(prmt(x,0u,0x2344u)); o[5]=__uint_as_float(prmt(y,0u,0x0144u)); o[7]=__uint_as_float(prmt(y,0u,0x2344u)); }
++// So inputs and activations are held times 2^100. What is left, 2^-26, goes into the exponents of the scales. Powers of two: every rounding stays as it was.
++constexpr float UP=0x1p100f; constexpr int DOWN=26; constexpr uint32_t FAR=0x32803280u; // FAR, added to two BF16 numbers without their signs: sets the top bit of those from 2^28 on (and of infinity and NaN)
++__device__ __forceinline__ uint32_t bf2(float lo,float hi){ uint32_t r; asm("cvt.rn.satfinite.bf16x2.f32 %0, %1, %2;":"=r"(r):"f"(hi),"f"(lo)); return r; }
++__device__ __forceinline__ float relu2(float x,float s,float is){ if(!(x>0.f)) return 0.f; float c=__uint_as_float(bf2(s*tanhf(x*is),0.f)<<16); return __half2float(__float2half_rn(c*c)); }
++__device__ __forceinline__ uint32_t four(uint32_t bits,uint32_t exc){ // 4 scales, a bit and an exception mark each -> 0..3 in a byte each
++    const uint32_t b=((bits&15u)*0x204081u)&0x01010101u,x=((exc&15u)*0x204081u)&0x01010101u; return b+b+(b^x^0x01010101u); }
++__device__ __forceinline__ uint32_t bytes4(uint32_t x){ x&=0xFFFFu; x=(x|x<<8)&0x00FF00FFu; return (x|x<<4)&0x0F0F0F0Fu; } // 4 nibbles -> a byte each
++__device__ __forceinline__ void scale4(uint32_t e,float* f){ f[0]=__uint_as_float((e<<23)&0x7F800000u); f[1]=__uint_as_float((e<<15)&0x7F800000u); f[2]=__uint_as_float((e<<7)&0x7F800000u); f[3]=__uint_as_float((e>>1)&0x7F800000u); }
++
++// From this clamp on relu2 can round to 256, and 256 squared is infinite in fp16. The baseline's result then depends on how it cuts its sums: see `exact`.
++constexpr float FULL=255.5f;
++// ---- what a step works on
++struct Ctl{ int next,over,exited,done[512]; }; // the queue of jobs; whether a sum did not fit; for `exact`: blocks that have left it, and shares added so far to each row. All zero between steps, like the sums
++struct Args{ const uint8_t *w1,*s1,*w2,*s2; const Extra* ex; const int* cnt; const uint16_t* maps; const int* ids; const float* rw; const uint32_t* a; uint32_t* out; unsigned long long* sum; Ctl* ctl; int rt,topk,rows,E; float s,is; };
++constexpr int UM=20; // most columns of the second matrix a block has on their way
++template<int R> struct Board{ // shared memory of a block that works on up to R rows at once
++    float x[R][K];          // the input rows. After the first matrix this and sc hold the bits and marks of the second matrix's scales, then its result
++    uint4 sc[KT1*64];       // the first matrix's scales, for 4 rows x 4 groups of columns each
++    float act[256][R];      // the active columns' values; before that the marks of the first matrix's scales
++    uint16_t col[256+UM];   // the active columns, then the last one UM times more; before that each thread's channel
++    uint8_t grp[256],off2[G]; uint32_t off1[KT1],head[HEAD],live[8]; int wc[8],route[R],row[R]; float wt[R]; // live: the channels that can matter; later a bit for every active column that starts a new group
++    int e,nt,n,inc,tile,rows,wild; }; // the job: tile row nt of expert e for n rows; inc = how many of a route's NT1 shares it settles; tile = where the tile row is, rows = rows the expert has; wild = an input is 2^28 or more. Read again after each phase: a value kept in a register would cost it for the whole block
++extern __shared__ __align__(16) char smem[];
++__device__ __forceinline__ int tid(){ int t; asm volatile("mov.u32 %0, %%tid.x;":"=r"(t)); return t; } // read afresh in each phase, so that addresses made from it do not occupy registers in the others
++
++// ---- lists of exceptions. Each byte: go on by that many scales and flip the mark there; 255: only go on. A list ends exactly at the end of its chunk, so the
++// lists of neighbouring chunks read as one. A thread takes 4 bytes, a block a page of 1,024 at a time.
++constexpr int PAGE=1024;
++__device__ __forceinline__ uint32_t ask(const Extra* X,int lo,int to){ const int i=lo+tid()*4; return i<to?__ldg((const uint32_t*)((const uint8_t*)X+i)):0u; }
++// flips the marks that the bytes from..to list in the plane E (which starts at the first of their chunks)
++template<int R> __device__ __forceinline__ void flips(Board<R>* S,const Extra* X,uint32_t q,int from,int to,uint32_t* E,int words){ // words = size of the plane
++    const int t=tid(),l=t&31,w=t>>5; int lo=from&~3,p0=-1; CHECK(from<=to&&to<=XB);
++    for(;;){ const int i=lo+t*4; const uint32_t more=ask(X,lo+PAGE,to); int s=0; // the next page is on its way while this one is worked on
++        #pragma unroll
++        for(int j=0;j<4;j++) if(i+j>=from&&i+j<to) s+=q>>(8*j)&255u;
++        int x=s;
++        #pragma unroll
++        for(int k=1;k<32;k*=2){ const int y=__shfl_up_sync(~0u,x,k); if(l>=k) x+=y; } // how far the lanes up to this one go
++        if(l==31) S->wc[w]=x; __syncthreads(); int pos=p0+x-s;
++        #pragma unroll
++        for(int k=0;k<8;k++){ const int c=S->wc[k]; if(k<w) pos+=c; p0+=c; }
++        #pragma unroll
++        for(int j=0;j<4;j++) if(i+j>=from&&i+j<to){ const int g=q>>(8*j)&255u; pos+=g; if(g!=255){ CHECK(uint32_t(pos>>5)<uint32_t(words)); atomicXor(E+(pos>>5),1u<<(pos&31)); } }
++        __syncthreads(); lo+=PAGE; if(lo>=to) return; q=more; } }
++
++// ---- first matrix
++// A row of the first matrix (row r of a tile row) times the input x, with the real scales and the baseline's order of additions: for what the fast code cannot take.
++__device__ __forceinline__ float row_sum(const Args& p,size_t tile,int r,const float* x){ const int n8=r>>5,v=(r>>3)&3,r8=r&7; float lo=0.f,hi=0.f;
++    for(int cg=0;cg<4;cg++){ float y=0.f; // a quarter of the columns: 8 of every 32
++        for(int k=0;k<48;k++){ const size_t T=tile*KT1+(k>>2); const float c=__uint_as_float(uint32_t(p.s1[T*1024+n8*128+v*32+r8*4+(k&3)])<<23),*z=x+k*32+cg*8; float b[8];
++            dec8(((const uint32_t*)(p.w1+T*16384))[((k&3)<<8|n8<<5|r8<<2|cg)*4+v],b);
++            #pragma unroll
++            for(int j=0;j<8;j++) b[j]*=0x1p126f;
++            y+=c*(b[0]*z[0]+b[1]*z[1]+b[2]*z[2]+b[3]*z[3]+b[4]*z[4]+b[5]*z[5]+b[6]*z[6]+b[7]*z[7]); }
++        if(cg&2) hi=cg&1?hi+y:y; else lo=cg&1?lo+y:y; }
++    return lo+hi; }
++// One tile row that way. A thread = a row.
++template<int R> __device__ __forceinline__ void plain(const Args& p,Board<R>* S,float (&g)[R]){ const int t=tid(),n=S->n;
++    for(int m=0;m<n;m++){ const uint32_t* a=p.a+size_t(S->row[m])*(K/2); for(int i=t;i<K/2;i+=256){ const uint32_t y=a[i]; S->x[m][2*i]=__uint_as_float(y<<16); S->x[m][2*i+1]=__uint_as_float(y&0xFFFF0000u); } } // as they are, not times UP
++    __syncthreads(); const bool mine=S->live[t>>5]>>(t&31)&1;
++    #pragma unroll
++    for(int m=0;m<R;m++) if(mine&&m<n) g[m]=relu2(row_sum(p,S->tile,t,S->x[m]),p.s,p.is); }
++// The bits of a tile row's scales: 4 x 12 for a thread's row
++__device__ __forceinline__ void plane(const Extra* X,int slot,uint32_t (&b)[3]){ const int t=tid();
++    #pragma unroll
++    for(int j=0;j<3;j++) if(slot<WILD) b[j]=__ldg((const uint16_t*)(X->pool+slot*PB)+j*256+t); }
++// The scales for this tile row, a byte each, into S->sc. b and q (the first page of the list) come in asked for. A thread = a row.
++template<int R> __device__ __forceinline__ void scales(Board<R>* S,const Extra* X,const uint8_t* F,const uint32_t (&b)[3],uint32_t q,int from,int to,int slot,uint32_t base){
++    const int t=tid(),w=t>>5,v=(t>>3)&3,r8=t&7; uint32_t* E=(uint32_t*)S->act; base=(base+DOWN)*0x01010101u; flips(S,X,q,from,to,E,PB/4);
++    #pragma unroll
++    for(int j=0;j<3;j++){ const uint32_t f=slot==RAW?0xFFFFu:((const uint16_t*)E)[j*256+t];
++        #pragma unroll
++        for(int i=0;i<4;i++){ const int kt=j*4+i; const uint32_t y=f>>(4*i)&15u; uint32_t e=base+S->off1[kt]+four(b[j]>>(4*i),y);
++            if(y==15u){ e=__ldg((const uint32_t*)(F+kt*1024+w*128+v*32+r8*4)); const uint32_t z=e&e<<1&e<<2&0x80808080u; e=(e&~((z>>7)*31u))+DOWN*0x01010101u; } // 224 and more: only zeros have those (else the tile row is WILD); kept finite
++            ((uint32_t*)S->sc)[kt*256+(w*8+r8)*4+v]=e; } }
++    __syncthreads(); }
++// One tile row (256 rows x 1536 columns), M input rows. Order of the additions as in the baseline, so h is the same in every bit. ww comes in with the first tile's
++// weights asked for; as soon as a quarter of a tile is used up, the same quarter of the next tile is asked for in its place (after the last tile that tile again:
++// cheaper than a branch or a second copy of the code). Few registers on purpose: only 64 bytes of weights a thread on their way.
++template<int M,int R> __device__ __forceinline__ void first(const Board<R>* S,const uint8_t* W,uint4 (&ww)[4],bool any,float s,float is,float (&g)[R]){
++    const int t=tid(),l=t&31,w=t>>5,r8=l>>2,cg=l&3; float acc[M][4];
++    #pragma unroll
++    for(int m=0;m<M;m++) for(int v=0;v<4;v++) acc[m][v]=0.f;
++    if(any){ // a thread reads 4 rows; nothing to read when none of them can matter
++        W+=t*16; const float* X=&S->x[0][cg*8]; const uint4* Q=S->sc+w*8+r8;
++        for(int kt=0;kt<KT1;kt++,X+=128,Q+=64){ const uint4 sc=*Q; const uint32_t sv[4]={sc.x,sc.y,sc.z,sc.w}; const uint8_t* next=W+min(kt+1,KT1-1)*16384;
++            #pragma unroll
++            for(int k=0;k<4;k++){ const uint32_t q[4]={ww[k].x,ww[k].y,ww[k].z,ww[k].w}; float4 x[M][2];
++                #pragma unroll
++                for(int m=0;m<M;m++){ const float4* p=(const float4*)(X+m*K+k*32); CHECK(Q-S->sc<KT1*64&&(const float*)(p+2)<=S->x[0]+R*K); x[m][0]=p[0]; x[m][1]=p[1]; }
++                #pragma unroll
++                for(int v=0;v<4;v++){ float b[8]; dec8(q[v],b); const float c=__uint_as_float((sv[v]>>(8*k)&0xFFu)<<23);
++                    #pragma unroll
++                    for(int m=0;m<M;m++) acc[m][v]+=c*(b[0]*x[m][0].x+b[1]*x[m][0].y+b[2]*x[m][0].z+b[3]*x[m][0].w+b[4]*x[m][1].x+b[5]*x[m][1].y+b[6]*x[m][1].z+b[7]*x[m][1].w); }
++                ww[k]=__ldg((const uint4*)(next+k*4096)); } } }
++    // four threads hold a quarter each of the same four rows: add up so that each thread ends with one row, then put row t on thread t
++    const int o=cg&1,home=(l&7)<<2|(l>>3); const bool mine=S->live[w]>>l&1;
++    #pragma unroll
++    for(int m=0;m<M;m++){ float lo=o?acc[m][1]:acc[m][0],hi=o?acc[m][3]:acc[m][2]; lo+=__shfl_xor_sync(~0u,o?acc[m][0]:acc[m][1],1); hi+=__shfl_xor_sync(~0u,o?acc[m][2]:acc[m][3],1);
++        float y=cg&2?hi:lo; y+=__shfl_xor_sync(~0u,cg&2?lo:hi,2); y=__shfl_sync(~0u,y,home); g[m]=mine?relu2(y,s,is):0.f; }
++}
++// ---- the list of jobs, the same in every block. R = most rows a job, RT = most routes, HD = for how many experts the first words of `extra` fit in here, CREW = blocks.
++// key: expert of a route. By place in the list: exp = expert | its rows << 9 | its first tile row << 20, parts, from = first job (the last one: number of all jobs).
++template<int R_,int RT_,int HD_,int CREW_,bool QUEUE_> struct Desk{ enum{ R=R_,RT=RT_,HD=HD_,CREW=CREW_,QUEUE=QUEUE_ };
++    Board<R> b; int total,next,cur,ready,per,round; uint32_t head[HD?HD:1][HEAD],exp[RT]; uint16_t from[RT+1]; short key[RT]; uint8_t parts[RT]; }; // ready: the next job is known and looked up; per = rows a job
++// A block's first job is fixed, the others it draws from a queue, early: while it still works on the second matrix. So it never waits for the answer. Blocks draw until they get a number that
++// is no job any more; that makes `total` draws in all, so whoever draws the last number knows that nobody will draw again and clears the queue for the next step.
++template<class DK> __device__ __forceinline__ int draw(const Args& p,DK* D){ return D->total>DK::CREW?atomicAdd(&p.ctl->next,1):0; }
++template<class DK> __device__ __forceinline__ void turn(const Args& p,DK* D,int ticket){ const int n=D->total; CHECK(uint32_t(ticket)<uint32_t(max(n,1))); D->next=n>DK::CREW?DK::CREW+(uint32_t(ticket)<uint32_t(n)?ticket:n):n; if(n>DK::CREW&&ticket==n-1) atomicExch(&p.ctl->next,0); } // a number out of range, left in the queue by someone else, is no job
++template<class DK> __device__ __forceinline__ void seek(DK* D){ const int job=D->next; for(int i=tid();i<DK::RT;i+=256) if(D->from[i]<=job&&job<D->from[i+1]) D->cur=i; } // which expert the next job belongs to
++__device__ __forceinline__ uint32_t full_head(int j){ return j<8?0u:j<10?WILD*0x01010101u:~0u; } // the first words of `extra` for clamps of FULL and more: no lists; the slow code for the first matrix, the real scales for the second
++template<class DK> __device__ __forceinline__ uint32_t first_word(const Args& p,DK* D){ const int t=tid(); if(t>=HEAD||D->next>=D->total) return 0u; return p.s>=FULL&&t<12?full_head(t):__ldg((const uint32_t*)(p.ex+(D->exp[D->cur]&511u))+t); } // its word t
++
++// ---- second matrix
++// Exponents 64..191 only (see `columns`). What is smaller adds nothing to a sum in units of 2^-32, what is larger does not fit in it.
++__device__ __forceinline__ uint32_t tame(uint32_t e){ const uint32_t a=(e>>7)&0x01010101u,b=(e>>6)&0x01010101u,none=(a|b)^0x01010101u,top=a&b; return (((e&~(none*255u))|none*64u)&~(top*64u))|top*63u; }
++// One column: times each row's activation, and the column U further on is asked for in its place
++template<int M,int R> __device__ __forceinline__ void column(const float (&act)[R],const uint8_t* C,uint32_t next,uint32_t& v,float (&acc)[M][8]){ float a[8]; dec8(v,a);
++    float x[M]; if constexpr(M==4){ const float4 y=*(const float4*)act; x[0]=y.x; x[1]=y.y; x[2]=y.z; x[3]=y.w; } else if constexpr(M==2){ const float2 y=*(const float2*)act; x[0]=y.x; x[1]=y.y; } else x[0]=act[0];
++    #pragma unroll
++    for(int m=0;m<M;m++){
++        #pragma unroll
++        for(int j=0;j<8;j++) acc[m][j]+=a[j]*x[m]; }
++    v=__ldg((const uint32_t*)(C+size_t(next)*COLB)); } // near the end the last column again: cheaper than a branch
++// The T listed columns for this thread's 8 outputs; v comes in with the first U asked for. The columns of a group share their scales, so they are not multiplied by them one by one: acc is
++// kept in units of the current group's scales and converted when the group changes. e = those scales (exponents, a byte each), at the end the ones that acc still has to be multiplied by.
++// Column i always sits in place i%U, so the loop over a group enters the unrolled code where the last one left it.
++template<int M,int U,int R> __device__ __forceinline__ void columns(const Args& p,const Board<R>* S,const uint8_t* C,int T,int c0,uint32_t b2,uint32_t (&v)[U],float (&acc)[M][8],uint2& e){
++    const int t=tid(); const uint8_t *B=(const uint8_t*)S->x+t*8,*E=B+NT1*PB; const uint32_t low=((const uint8_t*)S->head)[48+NT1]*0x01010101u; const uint2 base=make_uint2(bytes4(b2)+low,bytes4(b2>>16)+low); int i0=0,u=0;
++    while(i0+u<T){ const int gr=S->grp[i0+u];
++        { const int at=((gr>>3)-c0)*PB+(gr&7); CHECK(gr<G&&at>=0&&at+t*8<NT1*PB); const uint32_t bits=B[at],exc=E[at],o4=S->off2[gr]*0x01010101u; uint32_t e0=base.x+o4+four(bits,exc),e1=base.y+o4+four(bits>>4,exc>>4); float f[8];
++            if(exc==255u){ const uint8_t* y=p.s2+size_t(S->e)*SB+size_t((t>>5)*KT+(gr>>2))*1024+(t&31)*32; const uint4 y0=__ldg((const uint4*)y),y1=__ldg((const uint4*)(y+16)); const uint32_t k=gr&3,sel=k|(k+4u)<<4;
++                e0=tame((prmt(y0.x,y0.y,sel)&0xFFFFu)|prmt(y0.z,y0.w,sel)<<16); e1=tame((prmt(y1.x,y1.y,sel)&0xFFFFu)|prmt(y1.z,y1.w,sel)<<16); }
++            scale4(e.x+0x7F7F7F7Fu-e0,f); scale4(e.y+0x7F7F7F7Fu-e1,f+4); e=make_uint2(e0,e1); // old scale / new scale
++            #pragma unroll
++            for(int m=0;m<M;m++) for(int j=0;j<8;j++) acc[m][j]*=f[j]; }
++        int end=i0+u+1; for(;end<T;end=(end|31)+1){ const uint32_t m=S->live[end>>5]>>(end&31); if(m){ end+=__ffs(int(m))-1; break; } } end=min(end,T); // where the next group starts
++        for(bool on=true;on;){ const int left=end-i0; const float (*act)[R]=S->act+i0; const uint16_t* next=S->col+i0+U;
++            #define COLUMN(q) case q: if constexpr(q<U){ CHECK(i0+q<T&&T<=256); column<M>(act[q],C,next[q],v[q],acc); if(left==q+1){ on=false; u=q+1; break; } } [[fallthrough]];
++            switch(u){ COLUMN(0) COLUMN(1) COLUMN(2) COLUMN(3) COLUMN(4) COLUMN(5) COLUMN(6) COLUMN(7) COLUMN(8) COLUMN(9) COLUMN(10) COLUMN(11) COLUMN(12) COLUMN(13) COLUMN(14) COLUMN(15) COLUMN(16) COLUMN(17) COLUMN(18) COLUMN(19) default: u=U; }
++            #undef COLUMN
++            if(u==U){ u=0; i0+=U; } } } }
++// The same for M rows (or fewer: zeros), and the result into S->x. h: this thread's word of the next job's head, asked for.
++template<int M,int U,class DK> __device__ __forceinline__ void multiply(const Args& p,DK* D,const uint8_t* C,int T,int c0,uint32_t b2,uint32_t (&v)[U],uint32_t& h){
++    auto* S=&D->b; const int t=tid(); const bool mine=t<K/8; float acc[M][8],f[8]; uint2 last=make_uint2(0x7F7F7F7Fu,0x7F7F7F7Fu);
++    #pragma unroll
++    for(int m=0;m<M;m++) for(int j=0;j<8;j++) acc[m][j]=0.f;
++    if(mine) columns<M,U>(p,S,C,T,c0,b2,v,acc,last);
++    __syncthreads(); // the scales and the head are read no more
++    if(DK::QUEUE&&!DK::HD) h=first_word(p,D);
++    if(mine){ scale4(last.x+DOWN*0x01010101u,f); scale4(last.y+DOWN*0x01010101u,f+4);
++        #pragma unroll
++        for(int m=0;m<M;m++) for(int j=0;j<8;j++) S->x[m][t*8+j]=acc[m][j]*f[j]; }
++    __syncthreads(); }
++// The second matrix for this tile row's channels: list the active columns, read them, leave the result in S->x. False: no active column, no result. M = rows, 0: look it up.
++template<int M,int U,class DK> __device__ __forceinline__ bool second(const Args& p,DK* D,const float (&g)[DK::R],uint32_t& h){
++    auto* S=&D->b; const int t=tid(),l=t&31,w=t>>5,ch=S->col[t]; const bool mine=w<6; bool any=false; // 192 threads work on outputs: a thread = 8 outputs = 4 bytes of every column
++    #pragma unroll
++    for(int m=0;m<DK::R;m++) any|=g[m]!=0.f;
++    const uint32_t on=__ballot_sync(~0u,any); if(!l) S->wc[w]=__popc(on); __syncthreads(); // from here on nobody needs the input rows and the first matrix's scales
++    int i=0,T=0;
++    #pragma unroll
++    for(int k=0;k<8;k++){ const int c=S->wc[k]; if(k<w) i+=c; T+=c; }
++    if(!T) return false;
++    if(any){ i+=__popc(on&((1u<<l)-1u)); S->col[i]=uint16_t(ch); S->grp[i]=uint8_t(ch>>5);
++        #pragma unroll
++        for(int m=0;m<DK::R;m++) S->act[i][m]=g[m]*UP; }
++    __syncthreads();
++    const int e=S->e; const Extra* X=p.ex+e;
++    // asked for at once: the first columns and, for the chunks they lie in, bits, exceptions, bases and offsets of the scales; also this block's next job
++    int ticket=0; if(DK::QUEUE&&!t) ticket=draw(p,D);
++    const int c0=S->grp[0]>>3,nc=(S->grp[T-1]>>3)-c0+1,from=((const uint16_t*)S->head)[8+c0],to=((const uint16_t*)S->head)[8+c0+nc]; const uint8_t* slot=(const uint8_t*)S->head+40+c0;
++    uint2* B=(uint2*)S->x; uint32_t* E=(uint32_t*)(B+NT1*192); const uint8_t* C=p.w2+size_t(e)*WB+t*4; uint32_t v[U]; uint2 b[NT1];
++    #pragma unroll
++    for(int u=0;u<U;u++) v[u]=mine&&u<T?__ldg((const uint32_t*)(C+size_t(S->col[u])*COLB)):0u;
++    #pragma unroll
++    for(int c=0;c<NT1;c++) b[c]=mine&&c<nc&&slot[c]!=RAW?__ldg((const uint2*)(X->pool+slot[c]*PB)+t):make_uint2(0u,0u);
++    CHECK(nc>0&&c0+nc<=NT1); const uint32_t b2=mine?__ldg(&X->base2[t]):0u,o2=t<G/4?__ldg((const uint32_t*)X->off2+t):0u,q=ask(X,from&~3,to);
++    const uint32_t starts=__ballot_sync(~0u,t<T&&(!t||S->grp[t]!=S->grp[t-1])); if(!l) S->live[w]=starts; if(t<U) S->col[T+t]=S->col[T-1];
++    for(int j=t;j<nc*(PB/4);j+=256) E[j]=slot[j/(PB/4)]==RAW?~0u:0u;
++    if(t<G/4) ((uint32_t*)S->off2)[t]=o2;
++    #pragma unroll
++    for(int c=0;c<NT1;c++) if(mine&&c<nc) B[c*192+t]=b[c];
++    if(DK::QUEUE&&!t){ turn(p,D,ticket); D->ready=1; }
++    __syncthreads(); if(DK::QUEUE) seek(D); flips(S,X,q,from,to,E,nc*(PB/4));
++    if constexpr(M>0) multiply<M,U>(p,D,C,T,c0,b2,v,h); else{ const int n=S->n; if(n>2) multiply<4,U>(p,D,C,T,c0,b2,v,h); else if(n>1) multiply<2,U>(p,D,C,T,c0,b2,v,h); else multiply<1,U>(p,D,C,T,c0,b2,v,h); }
++    return true; }
++// ---- the end of a job: add its shares to the output rows. Blocks finish in any order. Integers add up to the same sum in every order, floats do not: so the sums are integers in units of 2^-32.
++// A word of the sums also counts its shares, in its lowest 8 bits (the value stands above, 48 bits). So the answer to the addition itself tells who came last, and that thread has the sum in hand:
++// it writes the output and clears the word for the next step. Nothing to wait for but that one answer. Shares of 128 and more (or NaN) go to a second array with all 64 bits, before they are
++// counted; the highest 8 bits count those.
++constexpr int WIDE=(16<<20)/8; constexpr unsigned long long BIG=1ull<<56; // where the second array is, in words
++__device__ __forceinline__ unsigned long long word(float y,int inc,bool& wide){ wide=!(fabsf(y)<0x1p39f); return (wide?BIG:(unsigned long long)llrintf(y)<<8)+inc; }
++__device__ __forceinline__ void last_share(const Args& p,int k,unsigned long long v){ // v = word k of the sums with every share in: write the output and clear the word for the next step
++    unsigned long long x=(unsigned long long)((long long)(v<<8)>>16); if((v-(x<<8))>>56){ __threadfence(); x+=atomicExch(p.sum+k+WIDE,0ull); } // wraps around like the sums themselves
++    atomicExch(p.sum+k,0ull); ((uint16_t*)p.out)[k]=uint16_t(bf2(float((long long)x)*0x1p-32f,0.f)); }
++template<class DK> __device__ __forceinline__ void add(const Args& p,DK* D,bool any,uint32_t h){ // any: there is a result; if not, the shares are only counted
++    auto* S=&D->b; const int t=tid(),n=S->n,inc=S->inc,all=p.topk*NT1;
++    for(int m=0;m<n;m+=2){ unsigned long long old[2][6]={}; bool over=false,wide; // two rows at a time. Set at the start: left open, `old` would count as in use all through the job
++        #pragma unroll
++        for(int i=0;i<2;i++) if(m+i<n){ unsigned long long* o=p.sum+size_t(S->row[m+i])*K+t; const float r=S->wt[m+i];
++            #pragma unroll
++            for(int j=0;j<6;j++){ const float y=any?S->x[m+i][t+j*256]*r*0x1p32f:0.f; const unsigned long long v=word(y,inc,wide);
++                if(wide){ over|=!(fabsf(y)<0x1p63f); atomicAdd(o+j*256+WIDE,(unsigned long long)llrintf(y)); __threadfence(); }
++                old[i][j]=atomicAdd(o+j*256,v); CHECK(int(old[i][j]&255u)+inc<=all); } } // more shares than a row has: something was left in scratch
++        if(over&&p.s>=FULL) atomicExch(&p.ctl->over,1); if(DK::QUEUE&&!DK::HD&&any&&!m&&t<HEAD) S->head[t]=h; // the head has been on its way as long as the additions
++        #pragma unroll
++        for(int i=0;i<2;i++) if(m+i<n){
++            #pragma unroll
++            for(int j=0;j<6;j++) if(int(old[i][j]&255u)+inc==all) last_share(p,S->row[m+i]*K+t+j*256,old[i][j]+word(any?S->x[m+i][t+j*256]*S->wt[m+i]*0x1p32f:0.f,inc,wide)); } } }
++// ---- one job: S->e, nt, n, inc, tile, rows, route, row and head
++template<class DK> __device__ __forceinline__ void tile_row(const Args& p,DK* D){ constexpr int R=DK::R; Board<R>* S=&D->b;
++    { const int t=tid(),w=t>>5,e=S->e,nt=S->nt,n=S->n,live=S->rows; const Extra* X=p.ex+e; const size_t at=S->tile; CHECK(uint32_t(e)<uint32_t(p.E)&&uint32_t(nt)<NT1&&n>0&&n<=R&&live<=N); const uint8_t* W=p.w1+at*(KT1*16384); const bool full=p.s>=FULL;
++    // Asked for at once: all that the first tile needs. The scales before the weights: they are few, and nothing can start without them.
++    const uint16_t* h=(const uint16_t*)S->head; const uint8_t* k8=(const uint8_t*)h; const int from=h[nt],to=h[nt+1],slot=k8[32+nt],low=k8[48+nt]; uint32_t b[3]={}; plane(X,slot,b); const uint32_t q=ask(X,from&~3,to);
++    uint32_t xv[R][3]={},al; uint4 ww[4]={}; int ch=nt*256+t; const uint32_t mine=0x01010101u<<((t&31)>>2); bool any=true; // mine = the 4 rows this thread reads
++    const uint32_t off=t<KT1?__ldg(&X->off1[nt][t]):0u,base=__ldg(&X->base1[nt*32+(t>>3)]); const float wt=t<n?p.rw[S->route[t]]:0.f;
++    #pragma unroll
++    for(int m=0;m<R;m++) if(m<n){ const uint32_t* a=p.a+size_t(S->row[m])*(K/2)+t; xv[m][0]=a[0]; xv[m][1]=a[256]; xv[m][2]=a[512]; }
++    if(p.cnt){ ch=p.maps[size_t(e)*N+ch]; const int k=live-(nt*256+w*32); al=k>=32?~0u:k<=0?0u:(1u<<k)-1u; any=al&mine; } else al=full?~0u:__ldg(&X->live[nt*8+w]);
++    if(any){ // the first tile; without cnt it is asked for before it is known whether the rows matter
++        #pragma unroll
++        for(int k=0;k<4;k++) ww[k]=__ldg((const uint4*)(W+k*4096)+t); }
++    uint32_t far=0u;
++    #pragma unroll
++    for(int m=0;m<R;m++) if(m<n){
++        #pragma unroll
++        for(int j=0;j<3;j++){ const uint32_t y=xv[m][j]; far|=(y&0x7FFF7FFFu)+FAR; S->x[m][2*(t+j*256)]=__uint_as_float(y<<16)*UP; S->x[m][2*(t+j*256)+1]=__uint_as_float(y&0xFFFF0000u)*UP; } }
++    if(far&0x80008000u) atomicExch(&S->wild,1);
++    if(t<KT1) S->off1[t]=off; if(t<n) S->wt[t]=wt; if(!(t&31)) S->live[w]=al; S->col[t]=uint16_t(ch); for(int i=t;i<PB/4;i+=256) ((uint32_t*)S->act)[i]=0u; __syncthreads();
++    bool some=false; uint32_t h1=0u;
++    if(nt*256<live){ float g[R]={};
++        if(S->wild||slot==WILD) plain(p,S,g);
++        else{ any=al&mine; scales(S,X,p.s1+at*(KT1*1024),b,q,from,to,slot,(base>>(4*(t&7))&15u)+low);
++            if(n==1) first<1>(S,W,ww,any,p.s,p.is,g); else if(n==2) first<2>(S,W,ww,any,p.s,p.is,g);
++            if constexpr(R==4){ if(n==3) first<3>(S,W,ww,any,p.s,p.is,g); else if(n==4) first<4>(S,W,ww,any,p.s,p.is,g); } }
++        if constexpr(R==4) some=second<0,16>(p,D,g,h1); else some=S->n>1?second<2,12>(p,D,g,h1):second<1,UM>(p,D,g,h1); }
++    add(p,D,some,h1); __syncthreads(); } }
++// ---- the step. A fixed crew of blocks shares out the jobs; every block first makes the same list of them. An expert picked by many rows is cut in parts: the parts of a tile row are
++// neighbours in the list, run side by side and so share one read of the weights through the L2 cache.
++template<int R> __device__ __forceinline__ int before(Board<R>* S,int x,int& all){ // the sum of x over the threads before this one, and over all of them
++    const int t=tid(),l=t&31,w=t>>5; int y=x;
++    #pragma unroll
++    for(int k=1;k<32;k*=2){ const int z=__shfl_up_sync(~0u,y,k); if(l>=k) y+=z; }
++    if(l==31) S->wc[w]=y; __syncthreads(); y-=x; all=0;
++    #pragma unroll
++    for(int k=0;k<8;k++){ const int c=S->wc[k]; if(k<w) y+=c; all+=c; }
++    __syncthreads(); return y; }
++// A place without an expert adds nothing, but its shares have to be counted too, or nobody would ever find the row complete: block b does that for row b (and b+blocks, ...). A row without any expert
++// gets no other shares: it is written here, as zeros. Weights and inputs of such places are never read.
++template<class DK> __device__ __forceinline__ void absent(const Args& p,const DK* D){ const int t=tid(),l=t&31;
++    for(int r=int(blockIdx.x);r<p.rows;r+=int(gridDim.x)){ int n=0; for(int k=0;k<p.topk;k+=32) n+=__popc(__ballot_sync(~0u,k+l<p.topk&&D->key[r*p.topk+k+l]<0)); if(!n) continue;
++        const int inc=n*NT1,all=p.topk*NT1;
++        #pragma unroll
++        for(int j=0;j<6;j++){ const int k=r*K+t+j*256; if(inc==all) ((uint16_t*)p.out)[k]=0; else{ const unsigned long long v=atomicAdd(p.sum+k,(unsigned long long)inc)+inc; if(int(v&255u)==all) last_share(p,k,v); } } } }
++template<class DK> __device__ __forceinline__ void crew(const Args& p){ constexpr int R=DK::R,RT=DK::RT,CREW=DK::CREW,HD=DK::HD;
++    DK* D=(DK*)smem; Board<R>* S=&D->b;
++    { constexpr int HV=(RT+255)/256; const int t=tid(); int *low=(int*)S->x[0],*num=low+512,*jobs=low+1024,*heavy=(int*)S->x[1],e[HV],rows[HV],at[HV],a[HV],sum=0; uint32_t head[HD?HEAD:1]; // low, num: an expert's first route and its number of rows
++    #pragma unroll
++    for(int h=0;h<HV;h++){ const int i=t+h*256; const int x=i<p.rt?__ldg(p.ids+i):-1; e[h]=uint32_t(x)<uint32_t(p.E)?x:-1; rows[h]=N; at[h]=0; } // an id can be anything, filler rows hold -1 or garbage. From here on -1 = no expert
++    for(int i=t;i<512;i+=256){ low[i]=0x7FFFFFFF; num[i]=0; jobs[i]=0; } __syncthreads();
++    #pragma unroll
++    for(int h=0;h<HV;h++){ const int i=t+h*256,x=e[h]; if(RT==HV*256||i<RT) D->key[i]=short(x); if(x<0) continue; CHECK(x<512); atomicMin(low+x,i); atomicAdd(num+x,1); at[h]=x*NT1; if(p.cnt){ rows[h]=__ldg(p.cnt+2*x); at[h]=__ldg(p.cnt+2*x+1); } // asked for early: it arrives while the list is made
++        if constexpr(HD>0){
++            #pragma unroll
++            for(int j=0;j<HEAD;j++) head[j]=__ldg((const uint32_t*)(p.ex+x)+j); } }
++    __syncthreads();
++    // The experts in the order of their first route. In large steps those with more than 4 rows (much to compute, little to read) are spread over the first 85% of the list, by how many
++    // rows they have above 4, among the others (much to read, little to compute): the two sorts overlap, and the last jobs are short ones.
++    #pragma unroll
++    for(int h=0;h<HV;h++){ const int i=t+h*256; int x=0,all; if(e[h]>=0&&low[e[h]]==i){ const int n=num[e[h]],tiles=max(1,(rows[h]+255)>>8); x=HD?1|n*tiles<<8|(n+R-1)/R*tiles<<20:n>4?1<<20|(n-4):1<<10; } a[h]=sum+before(S,x,all); sum+=all; }
++    // Up to 4 rows: jobs of one row where all of them fit in one round, for they end sooner. Rows of the same expert then read its weights side by side and share them through the L2 cache.
++    // With a queue also where not even jobs of two rows fit in one round: more and shorter jobs, but a loss as soon as that sharing is not perfect.
++    const int per=HD&&((sum>>8&0xFFF)<=CREW||(DK::QUEUE&&sum>>20>CREW))?1:R;
++    const int V=sum&1023,B=sum>>10&1023,A=sum>>20; // large steps: V = the rows above 4 of all heavy experts, B others, A heavy ones; heavy[k] = the rows above 4 of those before the k-th
++    if constexpr(!HD){
++        #pragma unroll
++        for(int h=0;h<HV;h++) if(e[h]>=0&&low[e[h]]==t+h*256&&num[e[h]]>4) heavy[a[h]>>20]=a[h]&1023;
++        __syncthreads(); }
++    #pragma unroll
++    for(int h=0;h<HV;h++){ if(e[h]<0||low[e[h]]!=t+h*256) continue; const int n=num[e[h]],q=(n+per-1)/per; int k=a[h];
++        if constexpr(HD>0) k&=255;
++        else{ // the k-th heavy one stands at 0.85*heavy[k]/V, the j-th of the others at (j+0.5)/B; equal: the others first
++            if(n>4) k=(k>>20)+min(B,(34*B*(k&1023)/(20*V)+1)/2);
++            else{ const int j=k>>10&1023; int lo=0,hi=A; while(lo<hi){ const int m=(lo+hi)/2; if(34*B*heavy[m]<20*V*(2*j+1)) lo=m+1; else hi=m; } k=j+lo; } }
++        CHECK(uint32_t(k)<uint32_t(RT)&&uint32_t(rows[h])<=uint32_t(N)&&uint32_t(at[h])<4096u); D->exp[k]=uint32_t(e[h])|uint32_t(rows[h])<<9|uint32_t(at[h])<<20; D->parts[k]=uint8_t(q); jobs[k]=q*max(1,(rows[h]+255)>>8);
++        if constexpr(HD>0){ const bool full=p.s>=FULL;
++            #pragma unroll
++            for(int j=0;j<HEAD;j++) D->head[k][j]=full&&j<12?full_head(j):head[j]; } }
++    __syncthreads(); sum=0;
++    #pragma unroll
++    for(int h=0;h<HV;h++){ const int i=t+h*256; int all; const int f=sum+before(S,i<RT?jobs[i]:0,all); sum+=all; if(i<RT) D->from[i]=uint16_t(f); }
++    if(!t){ const int c=min(sum,CREW),b=blockIdx.x; D->from[RT]=uint16_t(sum); D->total=sum; D->per=per; D->round=D->ready=0; D->next=b>=c?sum:HD?c-1-b:b; } __syncthreads(); }
++    absent(p,D);
++    for(;;){ const int t=tid(),l=t&31,job=D->next; if(job>=D->total) break;
++        if(!D->ready){ seek(D); __syncthreads(); if(!HD){ const uint32_t h=first_word(p,D); if(t<HEAD) S->head[t]=h; } }
++        const int i=D->cur; CHECK(job>=0&&uint32_t(i)<uint32_t(RT)); if constexpr(HD>0) if(t<HEAD) S->head[t]=D->head[i][t];
++        if(t<32){ const uint32_t x=D->exp[i]; const int e=x&511u,live=x>>9&2047u,q=D->parts[i],j=job-D->from[i],nt=j/q,per=D->per,skip=j%q*per; int c=0; // skip = rows of the expert that belong to the parts before this one
++            for(int r=l;r<(RT+31)/32*32;r+=32){ const bool m=r<p.rt&&D->key[r]==e; const uint32_t h=__ballot_sync(~0u,m); if(m){ const int k=c+__popc(h&((1u<<l)-1u))-skip; if(k>=0&&k<per){ S->route[k]=r; S->row[k]=r/p.topk; } } c+=__popc(h); }
++            if(!l){ S->e=e; S->nt=nt; S->n=min(per,c-skip); S->inc=nt?1:1+NT1-max(1,(live+255)>>8); S->tile=int(x>>20)+nt; S->rows=live; S->wild=0; } } // tile rows that the packed copy does not have are settled with the first
++        __syncthreads(); if(!t) D->ready=0;
++        tile_row(p,D);
++        if(!DK::QUEUE){ if(!tid()) D->next=++D->round*CREW+int(blockIdx.x); __syncthreads(); }
++        else if(!D->ready){ if(!tid()) turn(p,D,draw(p,D)); __syncthreads(); } } // no active column: not drawn yet
++}
++// Up to 4 rows: little to compute, so three blocks on an SM. The first 144 jobs go to the blocks in reverse, the rest to a queue, as in large steps. THE GAMBLE, and the only difference to
++// entry.cu (there block b does the jobs 144+b, ...): good if some SMs are served faster than others, bad if the second jobs then crowd on a few SMs. The queue also turns on the finer cut, see `per`.
++constexpr int SMS=48,FEW=40; typedef Desk<2,FEW,FEW,3*SMS,true> Small; typedef Desk<4,512,0,2*SMS,true> Large;
++__global__ void __launch_bounds__(256,3) small_step(const Args p){ crew<Small>(p); }
++// More rows: the instructions count as much as the memory, so parts of up to 4 rows (they share the decoding of the weights), two blocks on an SM, and a queue.
++__global__ void __launch_bounds__(256,2) large_step(const Args p){ crew<Large>(p); }
++// ---- Clamps of FULL and more. One infinite activation makes the sum it is part of infinite or NaN, and that becomes the largest or the smallest 64-bit integer; two of those cancel, and
++// finite channels in the same sum are lost. So the baseline's result depends on its sums: four for a route, of 448 channels each, not one for each tile row. The kernels above only report such
++// a sum; this one then does the whole step again, with the baseline's sums and nothing clever. Without a report it does nothing.
++constexpr int QC=N/4; struct Plain{ Board<1> b; float act[QC]; uint16_t col[QC]; };
++__device__ __forceinline__ int below(const uint16_t* map,int n,int c){ int lo=0; while(lo<n){ const int m=(lo+n)/2; if(map[m]<c) lo=m+1; else n=m; } return lo; } // how many of n live rows belong to channels below c
++// counts a route's quarter in. The additions are complete before that; whoever completes the count writes the row and clears it for the next step
++__device__ __forceinline__ void settle(const Args& p,Board<1>* S){
++    __threadfence(); __syncthreads(); const int t=tid(),r=S->row[0]; if(!t){ S->n=atomicAdd(&p.ctl->done[r],1)+1==p.topk*4; __threadfence(); } __syncthreads();
++    if(S->n){ unsigned long long* s=p.sum+size_t(r)*K+2*t; uint32_t* o=p.out+size_t(r)*(K/2)+t; if(!t) p.ctl->done[r]=0;
++        #pragma unroll
++        for(int j=0;j<3;j++){ const long long x=(long long)atomicExch(s+j*512,0ull),y=(long long)atomicExch(s+j*512+1,0ull); o[j*256]=bf2(float(x)*0x1p-32f,float(y)*0x1p-32f); } } __syncthreads(); }
++__global__ void __launch_bounds__(256,2) exact(const Args p){ Plain* D=(Plain*)smem; Board<1>* S=&D->b; const int t=threadIdx.x; const bool on=p.ctl->over!=0;
++    if(on) for(int job=blockIdx.x;job<p.rt*4;job+=2*SMS){ // a route and a quarter of the channels
++        const int q=job>>2,c0=(job&3)*QC,e=p.ids[q],r=q/p.topk; if(!t) S->row[0]=r; if(uint32_t(e)<uint32_t(p.E)){ int lo=c0,hi=c0+QC; size_t at=size_t(e)*NT1; const uint16_t* map=nullptr; // rows lo..hi of the first matrix. No expert: nothing to add, only to count
++        if(p.cnt){ const int live=p.cnt[2*e]; at=size_t(p.cnt[2*e+1]); map=p.maps+size_t(e)*N; lo=below(map,live,c0); hi=below(map,live,c0+QC); }
++        const uint32_t* a=p.a+size_t(r)*(K/2); for(int i=t;i<K/2;i+=256){ const uint32_t x=a[i]; S->x[0][2*i]=__uint_as_float(x<<16); S->x[0][2*i+1]=__uint_as_float(x&0xFFFF0000u); } __syncthreads();
++        for(int i=t;i<hi-lo;i+=256){ const int row=lo+i; D->act[i]=relu2(row_sum(p,at+(row>>8),row&255,S->x[0]),p.s,p.is); D->col[i]=uint16_t(map?map[row]:row); } // a thread = a row
++        __syncthreads(); if(t<K/8){ float y[8]={0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f}; // a thread = 8 outputs
++            for(int i=0;i<hi-lo;i++){ const float x=D->act[i]; if(x==0.f) continue; const int c=D->col[i]; float b[8]; dec8(*(const uint32_t*)(p.w2+size_t(e)*WB+size_t(c)*COLB+t*4),b);
++                for(int j=0;j<8;j++){ const int o=t*8+j; y[j]+=b[j]*0x1p126f*__uint_as_float(uint32_t(p.s2[size_t(e)*SB+size_t((o>>8)*KT+(c>>7))*1024+(o&255)*4+((c>>5)&3)])<<23)*x; } }
++            for(int j=0;j<8;j++) atomicAdd(p.sum+size_t(r)*K+t*8+j,(unsigned long long)llrintf(y[j]*p.rw[q]*0x1p32f)); } }
++        settle(p,S); }
++    __syncthreads(); if(!t){ __threadfence(); if(atomicAdd(&p.ctl->exited,1)==2*SMS-1){ __threadfence(); atomicExch(&p.ctl->over,0); atomicExch(&p.ctl->exited,0); } } } // the last block to leave: all have read the flag
++// ---- once a layer: fill `extra`. A block = one expert. Bases and offsets are searched for in turn: those that leave the fewest exceptions.
++struct Pen{ uint8_t* o; int n,pos; __device__ void put(int b){ if(o) o[n]=uint8_t(b); n++; } __device__ void go(int p){ int d=p-pos; for(;d>=255;d-=255) put(255); put(d); pos=p; } };
++__device__ int list(const uint32_t* E,uint8_t* o){ // writes (o null: only measures) the list for the marks of a chunk; E null: no marks
++    Pen q{o,0,-1}; if(E) for(int i=0;i<CH/32;i++) for(uint32_t x=E[i];x;x&=x-1u) q.go(i*32+__ffs(int(x))-1);
++    if(q.pos<CH-1){ q.go(CH-1); q.put(0); } return q.n; } // to the end of the chunk: flip its last mark twice
++template<class T> __device__ int window(const T* h,int b){ // counts of 64 values -> where to put 0..3 so that most are 1 or 2 and hardly any is outside
++    int n=0; for(int i=0;i<64;i++) n+=h[i]; int best=8*(n-h[b]-h[b+1]-h[b+2]-h[b+3])+h[b]+h[b+3];
++    for(int i=0;i<61;i++){ const int c=8*(n-h[i]-h[i+1]-h[i+2]-h[i+3])+h[i]+h[i+3]; if(c<best){ best=c; b=i; } } return b; }
++__global__ void pack(const uint8_t* w1,const uint8_t* s1,const uint8_t* w2,const uint8_t* s2,const int* cnt,Extra* ex){
++    __shared__ int hist[G][64],off[G],len[2][NT1]; __shared__ uint32_t wild[NT1],live[G],bits[NT1*PB/4],exc[NT1*PB/4]; const int t=threadIdx.x,l=t&31,w=t>>5,vv=(t>>3)&3,r8=t&7; const size_t e=blockIdx.x; Extra* X=ex+e;
++    const int rows=cnt?cnt[2*e]:N; const size_t at=cnt?size_t(cnt[2*e+1]):e*NT1; uint8_t v[2][8][G]; unsigned long long need[2][8]; int base[2][8];
++    // this thread's lines: of the first matrix one row of every tile row, of the second 8 outputs. need = scales with a weight that is not zero, in a channel that matters
++    for(int q=0;q<2;q++) for(int j=0;j<8;j++){ need[q][j]=0ull; base[q][j]=0; } if(t<G) live[t]=0u; if(t<NT1) wild[t]=0u; __syncthreads();
++    if(w<6) for(int g=0;g<G;g++){ uint32_t o=0; for(int c=0;c<32;c++){ const uint32_t x=*(const uint32_t*)(w2+e*WB+size_t(g*32+c)*COLB+t*4)&0x77777777u; if(x) atomicOr(&live[g],1u<<c); o|=x; }
++        for(int j=0;j<8;j++){ v[1][j][g]=s2[e*SB+size_t(w*KT+(g>>2))*1024+l*32+j*4+(g&3)]; if(o>>(4*j)&7u) need[1][j]|=1ull<<g; } }
++    __syncthreads();
++    for(int c=0;c<NT1;c++){ const int r=c*256+t; if(r>=rows||!(cnt||(live[r>>5]>>(r&31)&1u))) continue;
++        for(int kt=0;kt<KT1;kt++){ const size_t T=(at+c)*KT1+kt; const uint32_t x=*(const uint32_t*)(s1+T*1024+w*128+vv*32+r8*4);
++            for(int k=0;k<4;k++){ uint32_t o=0; for(int cg=0;cg<4;cg++) o|=*(const uint32_t*)(w1+T*16384+(k<<8|w<<5|r8<<2|cg)*16+vv*4); v[0][c][kt*4+k]=uint8_t(x>>(8*k)); if(o&0x77777777u){ need[0][c]|=1ull<<(kt*4+k); const int y=v[0][c][kt*4+k]; if(y>223) atomicOr(&wild[c],1u); } } } }
++    for(int q=0;q<2;q++) for(int s=0;s<(q?1:NT1);s++){ // the second matrix has one set of offsets, the first one for every tile row
++        const int C=q?G:48,j0=q?0:s,j1=q?(w<6?8:0):s+1; if(t<G) off[t]=0; __syncthreads();
++        for(int round=0;;round++){
++            for(int j=j0;j<j1;j++) if(need[q][j]){ int m=1<<20; for(int c=0;c<C;c++) if(need[q][j]>>c&1ull) m=min(m,v[q][j][c]-off[c]); uint8_t h[64]; for(int i=0;i<64;i++) h[i]=0;
++                for(int c=0;c<C;c++) if(need[q][j]>>c&1ull){ const int d=v[q][j][c]-off[c]-m+3; if(d<64) h[d]++; } base[q][j]=m-3+window(h,2); }
++            __syncthreads(); if(round==3) break;
++            for(int i=t;i<G*64;i+=256) hist[i>>6][i&63]=0; __syncthreads();
++            for(int j=j0;j<j1;j++) for(int c=0;c<C;c++) if(need[q][j]>>c&1ull){ const int d=v[q][j][c]-base[q][j]+32; if(d>=0&&d<64) atomicAdd(&hist[c][d],1); } __syncthreads();
++            if(t<C) off[t]=window(hist[t],32)-32; __syncthreads(); }
++        int least=off[0]; for(int c=1;c<C;c++) least=min(least,off[c]);
++        if(t<C){ if(q) X->off2[t]=uint8_t(off[t]-least); else ((uint8_t*)X->off1[s])[t]=uint8_t(off[t]-least); }
++        int* many=hist[0]; for(int i=t;i<320;i+=256) many[i]=0; if(!q&&t<32) X->base1[s*32+t]=0u; __syncthreads(); // the low from which 16 values reach the most bases
++        for(int j=j0;j<j1;j++){ base[q][j]+=least; if(need[q][j]) atomicAdd(&many[min(319,max(0,base[q][j]))],1); } __syncthreads();
++        if(!t){ int best=-1,b=0; for(int i=0;i<240;i++){ int k=0; for(int c=0;c<16;c++) k+=many[i+c]; if(k>best){ best=k; b=i; } } X->low[q?NT1:s]=uint8_t(b); } __syncthreads();
++        { const int low=X->low[q?NT1:s]; uint32_t x=0; for(int j=j0;j<j1;j++){ const uint32_t n=uint32_t(min(15,max(0,base[q][j]-low))); if(q) x|=n<<(4*j); else if(n) atomicOr(&X->base1[s*32+(t>>3)],n<<(4*(t&7))); } if(j1>j0&&q) X->base2[t]=x; }
++        __syncthreads(); }
++    for(int pass=0;pass<2;pass++){ for(int q=0;q<2;q++){ // measure the lists, share out the room, write
++            for(int i=t;i<NT1*PB/4;i+=256) bits[i]=exc[i]=0u; __syncthreads();
++            for(int c=0;c<(q?(w<6?G:0):NT1*KT1);c++){ // 4 scales of a row, or a group's scales for 8 outputs. Kept only if they decode to the real ones, in the way the step does it
++                const int n=q?8:4,s=c/KT1,kt=c%KT1; uint32_t nb=0,nx=0,want=0; bool bad=false; int o=0;
++                for(int j=0;j<n;j++) if(q?need[1][j]>>c&1ull:need[0][s]>>(kt*4+j)&1ull){ o=q?X->off2[c]:((const uint8_t*)X->off1[s])[kt*4+j]; const int d=(q?v[1][j][c]-base[1][j]:v[0][s][kt*4+j]-base[0][s])-o; want|=1u<<j; if(d<0||d>3) bad=true; else{ nb|=uint32_t(d>>1)<<j; nx|=uint32_t(d==0||d==3)<<j; } }
++                for(int h=0;h<n/4;h++){ uint32_t x; if(q) x=bytes4(X->base2[t]>>(16*h))+(uint32_t(X->low[NT1])+X->off2[c])*0x01010101u; else x=((X->base1[s*32+(t>>3)]>>(4*(t&7))&15u)+X->low[s])*0x01010101u+X->off1[s][kt]; x+=four(nb>>(4*h),nx>>(4*h));
++                    for(int j=0;j<4;j++){ const uint32_t y=x>>(8*j)&255u; bad|=(want>>(4*h+j)&1u&&y!=(q?v[1][4*h+j][c]:v[0][s][kt*4+j]))||(q?y<64u||y>191u:y>223u); } } // a scale that only zeros have can be anything in the range that the step can take
++                if(bad){ nb=0; nx=(1u<<n)-1u; } const int pos=q?((c>>3)*PB+t*8+(c&7))*8:s*CH+((kt>>2)*256+t)*16+(kt&3)*4; if(nb) atomicOr(&bits[pos>>5],nb<<(pos&31)); if(nx) atomicOr(&exc[pos>>5],nx<<(pos&31)); }
++            __syncthreads();
++            if(t<NT1){ if(!pass) len[q][t]=list(exc+t*(PB/4),nullptr); else if(q||X->slot[0][t]<WILD) list(X->slot[q][t]<WILD?exc+t*(PB/4):nullptr,(uint8_t*)X+X->at[q][t]); }
++            if(pass) for(int i=t;i<NT1*PB/4;i+=256){ const int s=X->slot[q][i/(PB/4)]; if(s<WILD) ((uint32_t*)(X->pool+s*PB))[i%(PB/4)]=bits[i]; }
++            __syncthreads(); }
++        if(!pass&&!t){ const int none=list(nullptr,nullptr); bool raw[2*NT1]; for(int c=0;c<2*NT1;c++) raw[c]=c<NT1&&(c*256>=rows||wild[c]); // the longest lists lose their plane until the rest fits
++            for(;;){ int sum=0,worst=-1; for(int c=0;c<2*NT1;c++){ const int n=len[c/NT1][c%NT1]; if(raw[c]) sum+=c<NT1?0:none; else{ sum+=PB+n; if(worst<0||n>len[worst/NT1][worst%NT1]) worst=c; } } if(sum<=XB-XFIX) break; raw[worst]=true; }
++            int n=0; for(int c=0;c<2*NT1;c++) X->slot[c/NT1][c%NT1]=!raw[c]?uint8_t(n++):c<NT1&&wild[c]?uint8_t(WILD):uint8_t(RAW); int a=XFIX+n*PB; for(int c=0;c<2*NT1;c++){ if(c==NT1) X->at[0][NT1]=uint16_t(a); X->at[c/NT1][c%NT1]=uint16_t(a); a+=!raw[c]?len[c/NT1][c%NT1]:c<NT1?0:none; } X->at[1][NT1]=uint16_t(a); X->slot[0][7]=X->slot[1][7]=uint8_t(RAW); }
++        __syncthreads(); }
++    if(t<G) X->live[t]=live[t];
++}
++// ---- interface
++struct Layer{ const void *w1,*s1,*w2,*s2,*cnt,*maps,*alive,*extra; };
++extern "C" size_t ex_extra_bytes(int E){ return size_t(E)*XB; }
++// On the host, once a layer: whatever a step turns into addresses inside shared memory, for every expert, also for those that no test ever picks. Every list lies in its place and ends exactly at the end of
++// its chunk; the channels of a packed copy ascend. 0, or -(expert+1) for the first expert where that does not hold: with such a table a step could leave its shared memory.
++static int inspect(const Extra* X,const int* cnt,const uint16_t* maps,int E){
++    for(int e=0;e<E;e++,X++){ const uint8_t* b=(const uint8_t*)X; bool ok=true; int planes=0; for(int c=0;c<2*NT1;c++) planes+=X->slot[c/NT1][c%NT1]<WILD;
++        for(int c=0;ok&&c<2*NT1;c++){ const int q=c/NT1,from=X->at[q][c%NT1],to=X->at[q][c%NT1+1],s=X->slot[q][c%NT1]; ok=from>=XFIX+planes*PB&&from<=to&&to<=XB&&(s<planes||s==RAW||(s==WILD&&!q));
++            if(ok){ int n=0; for(int i=from;i<to;i++) n+=b[i]; ok=!q&&s>=WILD?from==to:n==CH&&b[from]>0; } }
++        if(ok&&cnt){ const int live=cnt[2*e]; const uint16_t* m=maps+size_t(e)*N; ok=live>=0&&live<=N&&uint32_t(cnt[2*e+1])<4096u; for(int i=0;ok&&i<live;i++) ok=m[i]<N&&(!i||m[i-1]<=m[i]); }
++        if(!ok) return -(e+1); }
++    return 0; }
++extern "C" int ex_prepare(const Layer* L,void* extra,int E,void* st){ const cudaStream_t q=(cudaStream_t)st;
++    pack<<<E,256,0,q>>>((const uint8_t*)L->w1,(const uint8_t*)L->s1,(const uint8_t*)L->w2,(const uint8_t*)L->s2,(const int*)L->cnt,(Extra*)extra);
++    std::vector<Extra> x(E); std::vector<int> cnt; std::vector<uint16_t> maps; cudaMemcpyAsync(x.data(),extra,size_t(E)*XB,cudaMemcpyDefault,q); // what really stands there now
++    if(L->cnt){ cnt.resize(size_t(E)*2); maps.resize(size_t(E)*N); cudaMemcpyAsync(cnt.data(),L->cnt,cnt.size()*sizeof(int),cudaMemcpyDefault,q); cudaMemcpyAsync(maps.data(),L->maps,maps.size()*sizeof(uint16_t),cudaMemcpyDefault,q); }
++    const int e=cudaGetLastError(),f=cudaStreamSynchronize(q); return e?e:f?f:inspect(x.data(),L->cnt?cnt.data():nullptr,maps.data(),E); }
++extern "C" int ex_run(const Layer* L,const void* ids,const void* rw,const void* a,void* out,void* scratch,int rows,int topk,int E,float clamp,void* st){
++    static_assert(sizeof(Large)<=48*1024&&sizeof(Small)<=48*1024,"more shared memory than a kernel gets without asking"); const int rt=rows*topk; if(rows<1||topk<1||topk*NT1>255||rt>512||E>512) return -1; // the sums take 12 KiB a row, at most 6 MiB; their counts go up to 255
++    // scratch: sums from 0, the second array from 16 MiB (12 KiB a row each), the control block at 24 MiB. All of that is zero between steps. Clear of 8 to 12.5 MiB, where baseline.cu leaves its tables behind
++    const Args p{(const uint8_t*)L->w1,(const uint8_t*)L->s1,(const uint8_t*)L->w2,(const uint8_t*)L->s2,(const Extra*)L->extra,(const int*)L->cnt,(const uint16_t*)L->maps,(const int*)ids,(const float*)rw,(const uint32_t*)a,(uint32_t*)out,(unsigned long long*)scratch,(Ctl*)((char*)scratch+(24<<20)),rt,topk,rows,E,clamp,1.f/clamp};
++    const int jobs=rt*NT1,blocks=jobs<Small::CREW?jobs:int(Small::CREW); // never more jobs than that
++    if(rows<=4&&rt<=FEW) small_step<<<blocks,256,sizeof(Small),(cudaStream_t)st>>>(p); else large_step<<<int(Large::CREW),256,sizeof(Large),(cudaStream_t)st>>>(p);
++    if(clamp>=FULL) exact<<<2*SMS,256,sizeof(Plain),(cudaStream_t)st>>>(p); // does nothing unless a sum was reported
++    return cudaGetLastError(); }

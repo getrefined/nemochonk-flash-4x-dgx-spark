@@ -57,6 +57,8 @@ Face (revision `179060d3`, Apache-2.0), which keeps the numbering.
 | 0136 | vLLM pull request [74688](https://github.com/vllm-project/vllm/pull/74688) (merged), source part: when a draft is rejected and rounding leaves nothing to choose from, the token now comes from the target model. Before, it could be a token the target would never pick. vLLM's own test: 12 of 32 cases fail without it, none with it | none (always on) | only in that rare case |
 | 0137 | Ours, on top of 0011: scores and draft picks are gathered over b12x's RoCE path instead of NCCL. It switches itself off on a ring, where Sparks opposite each other have no direct link | `VLLM_ALLGATHER_B12X_ROCE=1` (`ROCE_GATHER` in `serve-fast.sh`), 0 is off | no. One user: about +0.6% |
 | 0138 | Ours, on top of 0132: prompts read the experts' second matrix straight from the column layout that the small steps use, so nothing is rebuilt first. Layers with fewer live channels than `TRIM_EXTRA` get a packed extra copy of the first matrix for small steps, and the scales are stored once instead of twice. The layout is part of b12x's kernel label | `VLLM_ML5_DIRECT_PROMPT=1` with `VLLM_ML5_PROMPT_BLOCK=128`, `VLLM_ML5_TRIM_EXTRA=0.51` (`DIRECT_PROMPT` and `TRIM_EXTRA` in `serve-fast.sh`), 0 is off | rounding only. Full check together with 0137 and our codes: +0.55% reading, +0.30% writing, +0.34% with 8 requests at once |
+| 0139 | Ours, on top of 0134: when the Sparks share out a prompt, each takes its own rows through sparse attention with every head, instead of all rows with its own heads. Long prompts are read faster, the more so the longer they are. Costs 1.1 GiB a Spark. Not tested on a ring. |
+| 0140 | Ours, on top of 0138: in steps of up to 48 rows, one kernel does the whole of a layer's routed experts, where four ran before. Helps most with many users. Needs about 14 MiB a layer and 64 MiB of working space. |
 
 Build `s8` with the vendored `b12x` at `84fa0d61`: `B12X=84fa0d61 deploy/build-opt.sh "0102 0004 0005 0006 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204 0106 0107 0108 0109 0110 0111 0112 0113 0114 0115 0116" spark-m5f:s8`.
 
@@ -86,5 +88,8 @@ Build `s20` with the `s19.1` list plus `0132 0133`, tagged `spark-m5f:s20`. In f
 Build `s21` with the `s20` list plus `0134 0135 0136`, tagged `spark-m5f:s21`. In full:
 `B12X=84fa0d61 deploy/build-opt.sh "0102 0004 0005 0006 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204 0106 0107 0108 0109 0110 0111 0112 0113 0114 0115 0116 0117 0118 0119 0120 0121 0122 0123 0124 0125 0126 0127 0128 0129 0130 0131 0132 0133 0134 0135 0136" spark-m5f:s21`.
 
-Build `s22` (the default of `deploy/serve-fast.sh`) with the `s21` list plus `0137 0138`, tagged `spark-m5f:s22`. In full:
+Build `s22` with the `s21` list plus `0137 0138`, tagged `spark-m5f:s22`. In full:
 `B12X=84fa0d61 deploy/build-opt.sh "0102 0004 0005 0006 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204 0106 0107 0108 0109 0110 0111 0112 0113 0114 0115 0116 0117 0118 0119 0120 0121 0122 0123 0124 0125 0126 0127 0128 0129 0130 0131 0132 0133 0134 0135 0136 0137 0138" spark-m5f:s22`.
+
+Build `s23` (the default of `deploy/serve-fast.sh`) with the `s22` list plus `0139 0140`, tagged `spark-m5f:s23`. In full:
+`B12X=84fa0d61 deploy/build-opt.sh "0102 0004 0005 0006 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204 0106 0107 0108 0109 0110 0111 0112 0113 0114 0115 0116 0117 0118 0119 0120 0121 0122 0123 0124 0125 0126 0127 0128 0129 0130 0131 0132 0133 0134 0135 0136 0137 0138 0139 0140" spark-m5f:s23`.
