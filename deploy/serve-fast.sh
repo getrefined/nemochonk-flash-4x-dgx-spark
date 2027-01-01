@@ -66,6 +66,10 @@ FAST_ENV+=" -e VLLM_ML5_SP_ROWS=${SHARE_ROWS:-512} -e VLLM_ML5_EXPERTS_EARLY=${E
 [ "${SHARE_ROWS:-512}" -eq 0 ] || FAST_ENV+=" -e VLLM_ML5_ROW_ATTENTION=${ROW_ATTENTION:-1}"
 # 0140: one kernel for the experts in steps of up to 48 rows (about 0.6 GiB or more a Spark). It needs ZERO_SKIP_ROWS. ONE_KERNEL=0 switches it off.
 [ "${ZERO_SKIP_ROWS:-48}" -eq 0 ] || FAST_ENV+=" -e VLLM_ML5_ONE_KERNEL=${ONE_KERNEL:-1}"
+# 0141: guesses are picked from 65,536 tokens instead of 262,144 in steps of up to DRAFT_WORDS rows (one to four users). DRAFT_WORDS=0 switches it off.
+if [ "${DRAFT_WORDS:-4}" -gt 0 ]; then
+  FAST_ENV+=" -e VLLM_ML5_DRAFT_WORDS=/opt/spark-m5f/draft-words.bin -e VLLM_ML5_DRAFT_WORDS_BITS=4 -e VLLM_ML5_DRAFT_WORDS_MAX_M=${DRAFT_WORDS:-4} -e VLLM_ML5_MTP_DRAFT_LMHEAD_BITS=0"
+fi
 [ "$COPY_DRAFTS" -eq 0 ] || FAST_ENV+=" -e VLLM_ML5_COPY_DRAFTS=$COPY_DRAFTS -e VLLM_ML5_COPY_MATCH=${COPY_MATCH:-16}"
 # 0129 and 0130, for tool calls and JSON output; 0 switches one off.
 FAST_ENV+=" -e VLLM_GRAMMAR_MAX_BLANKS=${MAX_BLANKS:-16} -e VLLM_QUOTE_TWINS=${QUOTE_TWINS:-0.01}"

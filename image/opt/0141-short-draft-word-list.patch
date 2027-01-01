@@ -1,0 +1,125 @@
+# Ours, on top of 0140: the draft head scores only 65,536 of the 262,144 tokens, a quarter of them on each Spark, for up to 4 rows (VLLM_ML5_DRAFT_WORDS=file of token ids).
+# Only the guesses are limited; the main model still picks from every token, so what it can write does not change. Needs /opt/spark-m5f/draft-words.bin from image/opt.
+--- a/vllm/model_executor/layers/quantization/online/nvfp4.py
++++ b/vllm/model_executor/layers/quantization/online/nvfp4.py
+@@ -147,6 +147,12 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
+ 
+         weight = self.get_weight_for_quantization(layer)
+         draft_bits = os.environ.get("VLLM_ML5_MTP_DRAFT_LMHEAD_BITS", "0")
++        if layer.__class__.__name__ == "ParallelLMHead":
++            from vllm.models.mistral.mistral_large5.nvidia import draft_words
++
++            words = draft_words.build(weight)
++            if words is not None:
++                object.__setattr__(layer, "_draft_words", words)  # not a submodule
+         if (
+             draft_bits in ("2", "3")
+             and layer.__class__.__name__ == "ParallelLMHead"
+--- /dev/null
++++ b/vllm/models/mistral/mistral_large5/nvidia/draft_words.py
+@@ -0,0 +1,88 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Draft head on a short word list. Drafts outside the list have probability zero; the target still
++verifies every draft against its full distribution, so the output distribution does not change."""
++import logging
++import os
++
++import torch
++
++from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
++
++logger = logging.getLogger("vllm.draft_words")
++MAX_ROWS = int(os.environ.get("VLLM_ML5_DRAFT_WORDS_MAX_M", "4"))
++
++
++class DraftWords:
++    def __init__(self, weight: torch.Tensor, path: str, bits: int) -> None:
++        import humming
++        from humming.layer import HummingLayerMethod
++        from humming.schema import HummingInputSchema, HummingWeightSchema
++
++        group = get_tp_group()
++        size, rank = group.world_size, group.rank_in_group
++        with open(path, "rb") as f:
++            ids = torch.frombuffer(bytearray(f.read()), dtype=torch.int32).long()
++        ids = ids.unique()  # sorted
++        assert ids.numel() % (size * 16) == 0, "list length must divide by ranks x 16"
++        assert 0 <= int(ids[0]) and int(ids[-1]) < weight.shape[0] * size
++        parts = [ids[r::size] for r in range(size)]
++        self.order = torch.cat(parts).to(weight.device)
++        # Rows live on the rank that owns the word: collect this rank's part from all ranks.
++        first = rank * weight.shape[0]
++        mine = None
++        for r, part in enumerate(parts):
++            rows = torch.zeros(part.numel(), weight.shape[1], dtype=torch.float32, device=weight.device)
++            here = (part >= first) & (part < first + weight.shape[0])
++            at = here.nonzero().squeeze(-1).to(weight.device)
++            rows[at] = weight[(part[here] - first).to(weight.device)].float()
++            rows = group.all_reduce(rows)
++            if r == rank:
++                mine = rows.to(torch.bfloat16).contiguous()
++            del rows
++        w_dtype = getattr(humming.dtypes, f"uint{bits}")
++        gs = 128 if bits == 3 else 64
++        q, sc, zp = humming.ops.quant_weight(mine, "bfloat16", str(w_dtype), gs, True, False, True, False, True)
++        mod = torch.nn.Module()
++        packed_zp = humming.ops.pack_weight(zp.transpose(-2, -1).contiguous(), bits)
++        for name, value in (
++            ("weight", humming.ops.pack_weight(q, bits)),
++            ("weight_scale", sc.to(torch.bfloat16)),
++            ("zero_point", packed_zp.transpose(-2, -1).contiguous()),
++        ):
++            mod.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
++        HummingLayerMethod.prepare_layer_meta(
++            mod,
++            shape_n=int(mine.shape[0]),
++            shape_k=int(mine.shape[1]),
++            weight_schema=HummingWeightSchema(
++                b_dtype=w_dtype, bs_dtype=humming.dtypes.bfloat16, weight_scale_group_size=gs,
++                weight_scale_type="group", has_zero_point=True, is_fp_zero_point=False,
++            ),
++            input_schema=HummingInputSchema(a_dtype=humming.dtypes.bfloat16, input_quant_mode="none"),
++            torch_dtype=torch.bfloat16,
++        )
++        HummingLayerMethod.transform_humming_layer(mod, allow_inplace=True)
++        mod.locks = torch.zeros((4096,), dtype=torch.int32, device=weight.device)
++        self.mod, self.forward = mod, HummingLayerMethod.forward_layer
++        self.vocab = weight.shape[0] * size
++        for m in range(1, MAX_ROWS + 1):  # compile now: a graph capture must not
++            self.forward(mod, mine[:1].repeat(m, 1).contiguous())
++        logger.warning("Draft words: %d of %d, %d a rank, %d bits.", ids.numel(), self.vocab, mine.shape[0], bits)
++        self.told = False
++
++    def logits(self, hidden: torch.Tensor, dtype: torch.dtype) -> torch.Tensor | None:
++        flat = hidden.reshape(-1, hidden.shape[-1])
++        if flat.shape[0] == 0 or flat.shape[0] > MAX_ROWS or flat.dtype != torch.bfloat16:
++            return None
++        scores = tensor_model_parallel_all_gather(self.forward(self.mod, flat.contiguous()).to(dtype))
++        full = scores.new_full((flat.shape[0], self.vocab), float("-inf"))
++        full.index_copy_(1, self.order, scores)
++        if not self.told:
++            self.told = True
++            logger.warning("Draft words: in use (%d rows).", flat.shape[0])
++        return full.reshape(*hidden.shape[:-1], -1)
++
++
++def build(weight: torch.Tensor) -> DraftWords | None:
++    path = os.environ.get("VLLM_ML5_DRAFT_WORDS", "")
++    return DraftWords(weight, path, int(os.environ.get("VLLM_ML5_DRAFT_WORDS_BITS", "4"))) if path else None
+--- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+@@ -388,7 +388,13 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
+         return self.model(input_ids, positions, hidden_states, inputs_embeds)
+ 
+     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+-        return self.logits_processor(self.lm_head, hidden_states)
++        words = getattr(self.lm_head, "_draft_words", None)
++        lp = self.logits_processor
++        if words is not None and lp.scale == 1.0 and lp.soft_cap is None:
++            out = words.logits(hidden_states, lp.head_dtype or hidden_states.dtype)
++            if out is not None:
++                return out[..., : lp.org_vocab_size]
++        return lp(self.lm_head, hidden_states)
+ 
+     def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+         return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)

@@ -27,6 +27,7 @@ RUN set -eu; test -n "$PATCHES"; \
     if [ -f "$Z" ]; then nvcc -O3 -arch=sm_121 -std=c++17 -shared -Xcompiler -fPIC -cudart shared "$Z" -o /opt/spark-m5f/libzskip.so; fi; \
     K="$S/vllm/model_executor/layers/fused_moe/one_kernel.cu"; \
     if [ -f "$K" ]; then nvcc -O3 -arch=sm_121 -std=c++17 -shared -Xcompiler -fPIC -cudart shared "$K" -o /opt/spark-m5f/libonekernel.so; fi; \
+    case " $PATCHES " in *" 0141 "*) cp /tmp/opt/draft-words.bin /opt/spark-m5f/draft-words.bin;; esac; \
     echo "$PATCHES" > /opt/spark-m5f/opt-patches; rm -rf /tmp/opt; \
     python3 -m compileall -q "$S/vllm/models/mistral" "$S/vllm/model_executor/layers" "$S/vllm/model_executor/kernels" "$S/vllm/v1/worker/gpu/spec_decode" \
       "$S/vllm/distributed"
