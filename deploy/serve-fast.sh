@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start the gated spark-m5f:s25 production configuration across all four DGX Sparks
+# Start the gated spark-m5f:s25.1 production configuration across all four DGX Sparks
 # (b12x 84fa0d61, sharded 8-bit stack, bit-exact BF12+CSR target lm_head, b12x W4A8 MoE,
 # b12x SM121 CuTe-DSL GDP prefill, fused Triton GDP decode, shared-expert overlap,
 # two-stage lm_head, integer copies of the dense layers for small steps, zero-skipping and shared reads in the routed experts,
@@ -18,7 +18,7 @@ case "${1:-start}" in
   *) echo "usage: serve-fast.sh [start|stop|status]"; exit 2 ;;
 esac
 
-export IMAGE=${IMAGE:-spark-m5f:s25}
+export IMAGE=${IMAGE:-spark-m5f:s25.1}
 export MAX_MODEL_LEN=${MAX_MODEL_LEN:-1048576}
 export KV_GIB=${KV_GIB:-12}
 export MAX_SEQS=${MAX_SEQS:-16}

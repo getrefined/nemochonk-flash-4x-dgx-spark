@@ -15,7 +15,8 @@ Mistral's weights run untuned, for about half a percent of accuracy.
 | **Extra download** | none | none | [15 GB](https://huggingface.co/therefineryjsy/NemoChonk-Flash-422B-A24B-Decode-Codes-4x-DGX-Spark) |
 
 - **Our codes** are optional, smaller copies of some of the weights that make writing faster: **[get them from Hugging Face](https://huggingface.co/therefineryjsy/NemoChonk-Flash-422B-A24B-Decode-Codes-4x-DGX-Spark)**.
-- **`s25` is the current version.** Prompts from about 3,500 tokens are read about 20% faster than with `s23`, and one user gets about 2% more writing speed ([details](#what-s25-adds)). It keeps less conversation in memory: about 1.37 million tokens in all, instead of about 2 million.
+- **`s25.1` is the current version: `s25` plus a fix for tool calls that never end. Rebuild if you use tools** ([details](#what-s251-fixes)).
+- **What `s25` brought.** Prompts from about 3,500 tokens are read about 20% faster than with `s23`, and one user gets about 2% more writing speed ([details](#what-s25-adds)). It keeps less conversation in memory: about 1.37 million tokens in all, instead of about 2 million.
 - **`s21` and later are tested on a switch only.** On a ring with no switch, use `s20`.
 - **Do not use anything before `s19.1` for tool calls.** Older versions could garble them or never finish them ([details](#what-s19-fixes)).
 - **You need** four DGX Sparks, joined in a [ring](#start-here) with no switch or through a [switch](#using-a-switch) that supports RoCE, and Mistral's weights
@@ -77,6 +78,23 @@ The default setup only, without our codes. Tokens a second in total.
 
 Each figure is the middle of repeated runs; some reading figures are single runs. `s19` was timed straight after a restart of the Sparks, `s20` later in the
 day; `s19.1`, timed under the same conditions as `s20`, gave 70, 153 and 275, so `s20` does not write slower. `s21` was timed straight after a restart; `s20`, timed in the same session, gave 71, 161, 282 and 2,522. `s22` was also timed straight after a restart; `s21`, timed in the same session, gave 73, 170, 289 and 2,760. `s23` was timed straight after a restart too; `s22`, timed in the same session, gave 75, 167, 300 and 2,790. `s25` was timed straight after a restart as well; `s23`, timed in the same session, gave 79, 177, 340 and 3,830. There is no published `s24`: its one change is part of `s25`. [Every step on its own](#what-each-step-added) is further down.
+
+## What `s25.1` fixes
+
+**Rebuild to `s25.1` if you use Flash with tools, for example in a coding agent.** A tool call could run on without end, and the client only
+showed a spinner. We met it in OpenCode on `s25`; the cause is the same in every earlier version.
+
+- **Cause.** A call should be the tool's name, an `[ARGS]` marker, then the arguments. Now and then the model writes `write": {` and leaves the
+  marker out. Unless a tool is marked `strict`, `mistral-common` 1.13.1 accepts any text as a name, and only the marker ends it. So the whole
+  file counted as the name, and a reply may not stop inside a name.
+- **Fix** (patch `0144`). A call must use one of the names the request offers, whether or not the client sets `strict`. Arguments are checked
+  no more strictly than before. `VLLM_TOOL_NAMES=0` switches it off.
+- **Checked.** Replayed with the real tokenizer, the old rule takes the faulty call whole and does not let it end; the new one refuses it right
+  after `write`. 48 of 48 live calls without `strict` were correct, as they were on `s25`: the fault is rare. Speed is unchanged. Only the
+  request parser differs from `s25`, so the accuracy figures below are those of `s25` and were not measured again.
+
+If your client can send `strict: true`, do so: it also holds the arguments to the tool's schema. LiteLLM's `hosted_vllm/` route removes it;
+its `openai/` route keeps it.
 
 ## What `s25` adds
 
