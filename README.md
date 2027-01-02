@@ -7,22 +7,22 @@ Mistral's weights run untuned, for about half a percent of accuracy.
 
 | Tokens a second | Untuned | **Default** | **With [our codes](#what-are-our-codes)** |
 |---|---|---|---|
-| **1 user** | 28 | **80** | **87** |
-| **4 users, total** | 76 | **180** | **192** |
-| **16 users, total** | 165 | **339** | **352** |
-| **Reading a 46K prompt** | 2,316 | **4,130** | **4,110** |
-| **Accuracy loss, reading / writing** | none | 0.56% / 0.26% | 0.56% / 0.31% |
+| **1 user** | 28 | **81** | **90** |
+| **4 users, total** | 76 | **183** | **191** |
+| **16 users, total** | 165 | **339** | **350** |
+| **Reading a 46K prompt** | 2,316 | **5,090** | **5,080** |
+| **Accuracy loss, reading / writing** | none | 0.55% / 0.26% | 0.55% / 0.32% |
 | **Extra download** | none | none | [15 GB](https://huggingface.co/therefineryjsy/NemoChonk-Flash-422B-A24B-Decode-Codes-4x-DGX-Spark) |
 
 - **Our codes** are optional, smaller copies of some of the weights that make writing faster: **[get them from Hugging Face](https://huggingface.co/therefineryjsy/NemoChonk-Flash-422B-A24B-Decode-Codes-4x-DGX-Spark)**.
-- **`s23` is the current version.** Long prompts are read 18 to 36% faster from about 40K tokens, and writing is about 13% faster with 16 users ([details](#what-s23-adds)). It needs about 2 GiB more memory on each Spark.
-- **`s21`, `s22` and `s23` are tested on a switch only.** On a ring with no switch, use `s20`.
+- **`s25` is the current version.** Prompts from about 3,500 tokens are read about 20% faster than with `s23`, and one user gets about 2% more writing speed ([details](#what-s25-adds)). It keeps less conversation in memory: about 1.37 million tokens in all, instead of about 2 million.
+- **`s21` and later are tested on a switch only.** On a ring with no switch, use `s20`.
 - **Do not use anything before `s19.1` for tool calls.** Older versions could garble them or never finish them ([details](#what-s19-fixes)).
 - **You need** four DGX Sparks, joined in a [ring](#start-here) with no switch or through a [switch](#using-a-switch) that supports RoCE, and Mistral's weights
   ([`mistralai/NemoChonk-Flash-422B-A24B-Preview`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)). A 100G switch works
   too: we measured writing 3 to 9% slower and prompt reading about 15% slower.
 
-Our two columns are `s23`, timed on freshly restarted Sparks. All measured on the same Sparks through a 200G switch, with no GPU clock limit. Both setups passed
+Our two columns are `s25`, timed on freshly restarted Sparks. All measured on the same Sparks through a 200G switch, with no GPU clock limit. Both setups passed
 the full accuracy check. Accuracy loss is the rise in perplexity against Mistral's weights.
 
 ## What are our codes?
@@ -38,7 +38,7 @@ weights take less time to read.
 | Size of each weight copy | 6 bits | 5 bits, and 4 bits in 40 of the 276 layers |
 | How they are made | Rounded when the engine starts | Made in advance with GPTQ |
 | Extra download | None | 15 GB |
-| One user | 80 tok/s | 87 tok/s |
+| One user | 81 tok/s | 90 tok/s |
 
 **Why they lose so little.** Simple rounding treats each weight on its own. GPTQ rounds them one after another and adjusts the remaining
 weights to make up for the error so far, using real inputs recorded from the model. That is how 4 and 5 bits stay close to the accuracy of 6.
@@ -72,10 +72,47 @@ The default setup only, without our codes. Tokens a second in total.
 | `s20` | Quicker follow-up turns, repeatable writing | 70 | 155 | 278 | 2,520 |
 | `s21` | Long prompts shared out, experts start early | 73 | 168 | 287 | 2,760 |
 | `s22` | Prompts read the experts directly, less waiting for scores | 75 | 166 | 298 | 2,840 |
-| **`s23`** | **Sparse attention shared out by rows, one kernel for the experts** | **80** | **180** | **339** | **3,790** |
+| `s23` | Sparse attention shared out by rows, one kernel for the experts | 80 | 180 | 339 | 3,790 |
+| **`s25`** | **Shared experts by rows, 8-bit input for the recurrent layers, a word list for guesses** | **81** | **183** | **339** | **4,640** |
 
 Each figure is the middle of repeated runs; some reading figures are single runs. `s19` was timed straight after a restart of the Sparks, `s20` later in the
-day; `s19.1`, timed under the same conditions as `s20`, gave 70, 153 and 275, so `s20` does not write slower. `s21` was timed straight after a restart; `s20`, timed in the same session, gave 71, 161, 282 and 2,522. `s22` was also timed straight after a restart; `s21`, timed in the same session, gave 73, 170, 289 and 2,760. `s23` was timed straight after a restart too; `s22`, timed in the same session, gave 75, 167, 300 and 2,790. [Every step on its own](#what-each-step-added) is further down.
+day; `s19.1`, timed under the same conditions as `s20`, gave 70, 153 and 275, so `s20` does not write slower. `s21` was timed straight after a restart; `s20`, timed in the same session, gave 71, 161, 282 and 2,522. `s22` was also timed straight after a restart; `s21`, timed in the same session, gave 73, 170, 289 and 2,760. `s23` was timed straight after a restart too; `s22`, timed in the same session, gave 75, 167, 300 and 2,790. `s25` was timed straight after a restart as well; `s23`, timed in the same session, gave 79, 177, 340 and 3,830. There is no published `s24`: its one change is part of `s25`. [Every step on its own](#what-each-step-added) is further down.
+
+## What `s25` adds
+
+**The shared experts are shared out by rows** (`0143`). When the Sparks share out a long prompt, each one now takes its own quarter of the tokens through the whole of a layer's
+shared experts. Before, every Spark did a quarter of the work for all tokens, and they had to exchange results twice in each layer. Now they do so once.
+
+**8-bit input for the recurrent layers** (`0142`). While a prompt is read, these layers round their input to 8 bits anyway. Doing that first lets them use a faster kernel.
+
+**A word list for the guesses** (`0141`). The small draft model guesses the next tokens from a list of 65,536 common ones instead of all 262,144, which makes each guess cheaper.
+Only the guesses are limited. The main model still picks from every token, so what it can write does not change.
+
+| Tokens a second | `s23`, default | `s25`, default | `s23`, with codes | `s25`, with codes |
+|---|---|---|---|---|
+| 1 user | 79.3 | **81.0** | 87.2 | **89.5** |
+| 4 users, total | 177 | **183** | 192 | **191** |
+| 4 users, 32 different prompts, total | 173 | **177** | 186 | **186** |
+| 16 users, total | 340 | **339** | 350 | **350** |
+| Reading a 14K prompt | 4,000 | **4,870** | 3,920 | **4,810** |
+| Reading a 46K prompt | 4,130 | **5,090** | 4,130 | **5,080** |
+| Reading a 120K prompt (one run) | 3,830 | **4,640** | 3,840 | **4,620** |
+
+Both versions one after the other on freshly restarted Sparks, through a 200G switch. Writing: the middle of six runs, three at temperature 0 and three at 1. The row with 32
+prompts is the middle of two runs.
+
+**Slower for rare names and codes.** Answers made mostly of unusual names or codes are written 4 to 9% slower than with `s23`, because the word list does not hold all their
+pieces. Ordinary prose and code after prompts of 25K and 108K tokens were level or slightly faster. `DRAFT_WORDS=0` switches the list off.
+
+**Accuracy.** The default setup passed the full check: +0.55% reading, +0.26% writing, +0.30% with 8 requests at once, 120 of 120 coding tasks. So did the setup with the codes:
++0.55%, +0.32% and +0.32%, 119 of 120. Neither had malformed tool calls, and both found five of five facts at 30K and 120K tokens. That check uses short prompts, so we also compared
+long texts with `s23` (-0.02%, give or take 0.05%) and ran 360 coding tasks that each followed about 3,000 tokens of other code: 360 solved, against 358 without the change to the experts.
+
+**Memory.** The shared experts by rows need 3.2 to 3.6 GiB more on each Spark. To make room, the conversation memory (`KV_GIB`) goes from 16 to 12 GiB a Spark. That holds
+1,374,052 tokens, so one conversation of the full 1M tokens still fits. At least 12 GiB stayed free in these runs. Asking for the scores of many long prompts (`prompt_logprobs`) brings that down to about 10 GiB.
+To get the old size back, start with `FFN_ROWS=0 KV_GIB=16`, which gives up most of the faster reading.
+
+**Not tested on a ring.** `FFN_ROWS=0`, `FP8_INPUT=0` and `DRAFT_WORDS=0` switch the three changes off one by one.
 
 ## What `s23` adds
 
@@ -229,7 +266,7 @@ drifted down, restart the Sparks. `s19.1` corrects a mistake in `0130` and runs 
 
 Perplexity is compared with Mistral's weights at full precision, on the reading path and on the writing path, each with a 95% interval
 inside +1%. Tool calling (128 of 130 cases against 128 on `s8`) and coding (119 to 120 of 120 tasks, run in a sandbox) show no significant
-change. Retrieval of five facts is 5 of 5 from 8K to 1M tokens (`s12`, `s13`, `s19`, `s20`, `s21` and `s22`: at 30K and 120K; `s23`: at 120K).
+change. Retrieval of five facts is 5 of 5 from 8K to 1M tokens (`s12`, `s13`, `s19`, `s20`, `s21` and `s22`: at 30K and 120K; `s23`: at 120K; `s25`: at 30K and 120K).
 
 The gate scores replies the model wrote itself. Text written by people was scored separately: 592 files, about 613,000 tokens, against the same reference as the gate.
 
