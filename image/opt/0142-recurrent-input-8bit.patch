@@ -1,0 +1,202 @@
+# Ours, on top of 0141: in prompt steps the recurrent layers take their input already rounded to 8 bits, which is how the kernel reads it anyway, so the faster prepared kernel can be used (VLLM_ML5_FP8_INPUT=1).
+# No extra memory. Needs the b12x prefill route for these layers (0116, 0121).
+diff --color -ruN -x __pycache__ a/vllm/models/mistral/mistral_large5/nvidia/fp8_input.py b/vllm/models/mistral/mistral_large5/nvidia/fp8_input.py
+--- a/vllm/models/mistral/mistral_large5/nvidia/fp8_input.py	1970-01-01 00:00:00.000000000 +0000
++++ b/vllm/models/mistral/mistral_large5/nvidia/fp8_input.py	2027-01-02 07:00:21.638582205 +0000
+@@ -0,0 +1,123 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Shared-out steps send a recurrent layer's input as MXFP8 and use it as it arrives (VLLM_ML5_FP8_INPUT=1).
++
++Each rank quantises its own rows, the values and scales are gathered, and b12x's GEMM takes them with the programs its BF16
++call prepared, so the kernel and the bits are the same as from a BF16 gather. Decay and beta are worked out from each rank's own
++BF16 rows. VLLM_ML5_FP8_INPUT_CHECK=1 also runs the BF16 way and compares every number."""
++import os
++
++import torch
++from b12x.gemm.blockscaled._a16 import _stream_context
++from b12x.gemm.blockscaled._linear import _mxfp8_scale_mma_from_input
++from b12x.gemm.blockscaled._preparation import functional_mxfp8_quantization, heuristic_plan
++from b12x.gemm.blockscaled._tuning import MXFP8_PREFILL_MIN_ROWS, BlockscaledQuery
++from b12x.preparation.types import require_prepared
++
++from vllm.distributed import (
++    get_tensor_model_parallel_rank,
++    tensor_model_parallel_all_gather,
++)
++from vllm.logger import init_logger
++from vllm.model_executor.kernels.linear.mxfp8.b12x import B12xMxfp8LinearKernel
++from vllm.model_executor.layers.quantization.utils.mxfp8_utils import mxfp8_e4m3_quantize
++from vllm.models.common.ops.sequence_parallel import sp_all_gather
++
++logger = init_logger(__name__)
++FP8_INPUT = os.environ.get("VLLM_ML5_FP8_INPUT", "0") == "1"
++_CHECK = os.environ.get("VLLM_ML5_FP8_INPUT_CHECK", "0") == "1"
++_seen = {"layers": 0, "uneven": 0, "bad": 0, "decay_same": 0, "rows": set(), "notes": set()}
++
++
++def mm_quantized(values: torch.Tensor, scale: torch.Tensor, packed, stream=None) -> torch.Tensor:
++    """values [rows, K] float8_e4m3fn and compact scales [rows, K / 32], against a weight from pack_weight."""
++    m, k = values.shape
++    w = packed.weight
++    if k != packed.in_features or k != packed.padded_in_features or not values.is_contiguous():
++        raise ValueError("mm_quantized needs contiguous rows of the weight's own, unpadded width")
++    query = BlockscaledQuery(
++        recipe="mxfp8", num_tokens=m, in_features=k, padded_in_features=k, out_features=w.values.shape[0], global_scale_kind="none",
++        expected_m=m, activation_mode="auto", activation_scale_available=False, source_contiguous=True, source_aligned=True,
++        output_mode="functional", workspace_form="owned", workspace_nbytes=None,
++    )
++    state = require_prepared(heuristic_plan(query, values.device), "gemm.blockscaled_precision", values.device)
++    state = state.resolve(values) if hasattr(state, "resolve") else state
++    if not functional_mxfp8_quantization(state.query, state.config):
++        raise RuntimeError("b12x prepared this shape without the MXFP8 quantiser")
++    core = state.short_dense if state.short_dense is not None and m < MXFP8_PREFILL_MIN_ROWS else state.dense
++    work = state.workspace
++    with torch.cuda.device(values.device), _stream_context(stream, values.device):
++        scales = _mxfp8_scale_mma_from_input(scale, rows=m, width=k, logical_width=k).view(torch.float8_e8m0fnu)
++        return core.run(
++            (values.view(m, k, 1), scales), (w.values.view(-1, k, 1), w.scale_mma.view(torch.float8_e8m0fnu)),
++            stream=stream, split_k_workspace=None if work is None else work.view(torch.float32),
++        )[:, :, 0]
++
++
++def takes_mxfp8_rows(attn: torch.nn.Module) -> bool:
++    linear = attn.wqkv_gate
++    return (
++        isinstance(getattr(linear.quant_method, "kernel", None), B12xMxfp8LinearKernel)
++        and linear.bias is None
++        and attn.w_decay_beta.bias is None
++        and attn.w_decay_beta.weight.dtype == torch.bfloat16
++        and hasattr(linear, "b12x_mxfp8_packed_weight")
++        and linear.b12x_mxfp8_packed_weight.in_features == linear.b12x_mxfp8_packed_weight.padded_in_features
++    )
++
++
++def _all_decay_weights(attn: torch.nn.Module) -> torch.Tensor:
++    weights = getattr(attn, "_all_decay_weights", None)
++    if weights is None:  # the warm-up's first long step, before any CUDA graph is captured
++        assert not torch.cuda.is_current_stream_capturing()
++        weights = tensor_model_parallel_all_gather(attn.w_decay_beta.weight.data.contiguous(), 0)
++        attn._all_decay_weights = weights
++    return weights
++
++
++def _compare(attn: torch.nn.Module, full: torch.Tensor, qkv_gate: torch.Tensor, decay_beta: torch.Tensor) -> None:
++    """The GEMM must match the BF16 way bit for bit. Decay and beta must match, or be no further from the exact sums:
++    cuBLAS picks another kernel for another row count."""
++    n = full.shape[0]
++    same = torch.equal(attn.wqkv_gate(full)[0], qkv_gate)
++    old = attn._decay_beta(full)
++    if torch.equal(old, decay_beta):
++        decay, note = True, "same bits"
++        _seen["decay_same"] += 1
++    else:
++        exact = full.double() @ attn.w_decay_beta.weight.double().T
++        e_old, e_new = (float((v.double() - exact).abs().mean()) for v in (old, decay_beta))
++        decay, note = e_new <= 1.05 * e_old, f"mean error {e_new:.3e}, BF16 way {e_old:.3e}"
++        if len(_seen["notes"]) < 12 and n not in _seen["notes"]:
++            _seen["notes"].add(n)
++            print(f"FP8INPUT decay rows {n}: {note}", flush=True)
++    _seen["layers"] += 1
++    _seen["uneven"] += n % 4 > 0
++    _seen["rows"].add(n)
++    if not (same and decay):
++        _seen["bad"] += 1
++        if _seen["bad"] <= 20:
++            print(f"FP8INPUT DIFFERENT rows {n} qkv_gate {same} decay_beta {decay} ({note}) {attn.prefix}", flush=True)
++    if _seen["layers"] % 400 == 0:
++        r = _seen["rows"]
++        print(f"FP8INPUT checked {_seen['layers']} layers, {_seen['uneven']} uneven, {len(r)} row counts from {min(r)} to {max(r)}, decay same bits {_seen['decay_same']}, different {_seen['bad']}", flush=True)
++
++
++def forward_mxfp8_rows(attn: torch.nn.Module, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
++    """The recurrent mixer for a step of `num_tokens` rows, from this rank's rows `x` of its input."""
++    assert not attn._use_fused_decode_prep(), "a shared-out step cannot be all decodes"
++    logger.info_once("Recurrent layers take their input as MXFP8 in shared-out steps")
++    width = x.shape[1]
++    x = x.contiguous()
++    values, scale = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=False)
++    values = tensor_model_parallel_all_gather(values.view(torch.uint8), 0)[:num_tokens]
++    scale = tensor_model_parallel_all_gather(scale.view(torch.uint8), 0)[:num_tokens]
++    qkv_gate = mm_quantized(values.view(torch.float8_e4m3fn), scale, attn.wqkv_gate.b12x_mxfp8_packed_weight)
++    # Each rank holds the decay and beta weights of its own heads only, so a rank's rows need every rank's weights: all
++    # heads for its own rows, then each rank keeps its heads for all rows.
++    rank, heads = get_tensor_model_parallel_rank(), attn.w_decay_beta.weight.shape[0]
++    weights = _all_decay_weights(attn)
++    decay_beta = tensor_model_parallel_all_gather(torch.mm(x, weights.T), 0)[:num_tokens, rank * heads : (rank + 1) * heads].contiguous()
++    if _CHECK and not torch.cuda.is_current_stream_capturing():
++        _compare(attn, sp_all_gather(x)[:num_tokens], qkv_gate, decay_beta)
++    # Only an all-decode step reads the hidden states; this one gives their shape.
++    return attn.from_projections(qkv_gate, decay_beta, x.new_empty(1, 1).expand(num_tokens, width))
+diff --color -ruN -x __pycache__ a/vllm/models/mistral/mistral_large5/nvidia/gdp.py b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp.py	2027-01-02 07:00:20.936585781 +0000
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp.py	2027-01-02 07:00:21.645582170 +0000
+@@ -1725,13 +1725,6 @@
+         hidden_states, or the same tensor pre-quantized."""
+         del positions
+         qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
+-        mixed_qkv, gate = qkv_gate.split(
+-            [
+-                (self.q_dim + self.k_dim + self.v_dim) // self.tp_size,
+-                self.output_dim // self.tp_size,
+-            ],
+-            dim=-1,
+-        )
+         layer_name = _encode_layer_name(self.prefix)
+         decay_beta = (
+             torch.ops.vllm.mistral_large5_gdp_decay_beta(
+@@ -1742,6 +1735,20 @@
+             if torch.compiler.is_compiling()
+             else self._decay_beta(hidden_states)
+         )
++        return self.from_projections(qkv_gate, decay_beta, hidden_states)
++
++    def from_projections(
++        self, qkv_gate: torch.Tensor, decay_beta: torch.Tensor, hidden_states: torch.Tensor
++    ) -> torch.Tensor:
++        """The rest of the layer. Only an all-decode step reads `hidden_states`; others take its shape."""
++        layer_name = _encode_layer_name(self.prefix)
++        mixed_qkv, gate = qkv_gate.split(
++            [
++                (self.q_dim + self.k_dim + self.v_dim) // self.tp_size,
++                self.output_dim // self.tp_size,
++            ],
++            dim=-1,
++        )
+         decay, beta = decay_beta.split(
+             [self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1
+         )
+diff --color -ruN -x __pycache__ a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mistral/mistral_large5/nvidia/model.py
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py	2027-01-02 07:00:20.937585775 +0000
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py	2027-01-02 07:00:21.645582170 +0000
+@@ -263,6 +263,7 @@
+     return name
+ 
+ 
++from .fp8_input import FP8_INPUT, forward_mxfp8_rows, takes_mxfp8_rows  # noqa: E402
+ from .row_attention import ROW_ATTENTION, fill_full_heads, forward_rows, row_step  # noqa: E402
+ 
+ 
+@@ -431,7 +432,13 @@
+         by_rows: tuple | None = None
+         if gather is not None and ROW_ATTENTION:
+             by_rows = row_step(self.self_attn, stored_normed(block_input[0]).shape[0], num_tokens)
+-        if by_rows is not None:
++        fp8_rows = (
++            FP8_INPUT
++            and gather is not None
++            and isinstance(self.self_attn, MistralGDPAttention)
++            and takes_mxfp8_rows(self.self_attn)
++        )
++        if by_rows is not None or fp8_rows:
+             normed = linear_input = stored_normed(block_input[0])
+         elif gather is not None:
+             normed_mixer = stored_normed(block_input[0])
+@@ -454,6 +461,8 @@
+ 
+         if by_rows is not None:
+             mixer_output = forward_rows(self.self_attn, normed, num_tokens, by_rows)
++        elif fp8_rows:
++            mixer_output = forward_mxfp8_rows(self.self_attn, normed, num_tokens)
+         elif isinstance(self.self_attn, MistralGDPAttention):
+             assert normed is not None
+             mixer_output = self.self_attn(

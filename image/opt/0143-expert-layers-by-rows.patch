@@ -1,0 +1,183 @@
+# Ours, on top of 0142: in shared-out prompts of 1,024 rows or more a Spark, each Spark takes its own rows through the whole shared experts and latent up-projection, so two exchanges a layer become one (VLLM_ML5_FFN_ROWS=1).
+# Costs 3.2 to 3.6 GiB a Spark. Needs 0134. VLLM_ML5_FFN_ROWS_CHECK=1 compares both ways.
+diff --color -ruN -x __pycache__ a/vllm/models/mistral/mistral_large5/nvidia/ffn_rows.py b/vllm/models/mistral/mistral_large5/nvidia/ffn_rows.py
+--- a/vllm/models/mistral/mistral_large5/nvidia/ffn_rows.py	1970-01-01 00:00:00.000000000 +0000
++++ b/vllm/models/mistral/mistral_large5/nvidia/ffn_rows.py	2027-01-02 07:00:22.488577876 +0000
+@@ -0,0 +1,95 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Expert layers by rows in row-shared (SP residual) steps (VLLM_ML5_FFN_ROWS=1).
++
++Each rank holds the whole shared experts and the whole latent up-projection and runs them on its own rows, so their
++input is not gathered and their output is not summed over the ranks. The routed experts stay split by weight: their
++partial sums are reduce-scattered, still in the latent size. Inputs are rounded as before (every share is a whole
++number of 32-wide blocks); only the order of the sums differs. VLLM_ML5_FFN_ROWS_CHECK=1 also runs the usual way and
++prints how far apart the two are."""
++
++import os
++from typing import Any
++
++import torch
++from torch import nn
++
++from vllm.distributed import tensor_model_parallel_all_gather
++from vllm.logger import init_logger
++from vllm.model_executor.layers.linear import ReplicatedLinear
++from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter
++
++from .row_attention import _PlainQuant
++
++logger = init_logger(__name__)
++FFN_ROWS = os.environ.get("VLLM_ML5_FFN_ROWS", "0") == "1"
++FFN_ROWS_CHECK = os.environ.get("VLLM_ML5_FFN_ROWS_CHECK", "0") == "1"
++FFN_ROWS_MIN = 1024
++_checked = [0]
++
++
++class FullFFN(nn.Module):
++    """The shared experts' two matrices and the latent up-projection, whole."""
++
++    def __init__(self, *, hidden_size: int, intermediate_size: int, latent_size: int, quant_config: Any, up_quant_config: Any, prefix: str) -> None:
++        super().__init__()
++
++        def linear(a: int, b: int, quant: Any, name: str) -> ReplicatedLinear:
++            layer = ReplicatedLinear(a, b, bias=False, quant_config=None if quant is None else _PlainQuant(quant), prefix=f"{prefix}.{name}")
++            layer._reads_only = True
++            return layer
++
++        self.w1 = linear(hidden_size, intermediate_size, quant_config, "shared_experts.w1")
++        self.w2 = linear(intermediate_size, hidden_size, quant_config, "shared_experts.w2")
++        self.up = linear(latent_size, hidden_size, up_quant_config, "routed_expert_up_proj")
++
++    @torch.no_grad()
++    def fill(self, w1: nn.Module, w2: nn.Module, up: nn.Module) -> None:
++        """From the ranks' shares, before the kernels prepare the weights."""
++        for full, part, dim in ((self.w1, w1, 0), (self.w2, w2, 1), (self.up, up, 1)):
++            for name, whole in full.named_parameters():
++                own = getattr(part, name).data
++                raw = own.view(torch.uint8) if own.dtype.itemsize == 1 else own
++                new = tensor_model_parallel_all_gather(raw.contiguous().cuda(), dim).contiguous()
++                assert new.shape == whole.shape and own.dtype == whole.dtype, (name, new.shape, whole.shape, own.dtype, whole.dtype)
++                whole.data.copy_(new.view(whole.dtype))
++
++
++def fill_full_ffn(root: nn.Module) -> set[str]:
++    """Fill every FullFFN under `root`; returns the parameter names it set."""
++    names: set[str] = set()
++    for name, module in root.named_modules():
++        full = getattr(module, "full_ffn", None)
++        if isinstance(full, FullFFN):
++            full.fill(module.shared_experts.w1, module.shared_experts.w2, module.routed_expert_up_proj)
++            names.update(f"{name}.full_ffn.{leaf}" for leaf, _ in full.named_parameters())
++    if names:
++        logger.info("Expert layers by rows: %d whole weights filled", len(names))
++    return names
++
++
++def takes_ffn_rows(mlp: nn.Module | None, num_tokens: int) -> bool:
++    return (
++        getattr(mlp, "full_ffn", None) is not None
++        and num_tokens >= FFN_ROWS_MIN
++        and not torch.cuda.is_current_stream_capturing()
++    )
++
++
++def forward_ffn_rows(mlp: nn.Module, normed: torch.Tensor, early: tuple) -> torch.Tensor:
++    """This rank's finished rows of the expert layer (`normed`: this rank's rows of the shared experts' input)."""
++    logger.info_once("Expert layers by rows: in use")
++    full = mlp.full_ffn
++    routed = torch.ops.vllm.ml5_experts_join(*early, normed, -id(mlp), mlp.latent_size)
++    routed, _ = full.up(mlp.routed_expert_norm(sp_reduce_scatter(routed)))
++    shared, _ = full.w1(normed)
++    shared = torch.ops.vllm.mistral_large5_clamped_relu2(shared, mlp.shared_experts.clamp_scale)
++    shared, _ = full.w2(shared)
++    return shared + routed
++
++
++def compare(new: torch.Tensor, old: torch.Tensor, own: int) -> None:
++    """Print how far apart the two ways are, over this rank's real rows."""
++    a, b = new[:own].float(), old[:own].float()
++    off = ((a - b).norm() / b.norm().clamp_min(1e-9)).item()
++    _checked[0] += 1
++    print(f"ffn-rows check {_checked[0]}: rows {own}, relative difference {off:.2e}{'' if off < 0.02 else ' TOO FAR'}", flush=True)
+diff --color -ruN -x __pycache__ a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mistral/mistral_large5/nvidia/model.py
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py	2027-01-02 07:00:22.246579109 +0000
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py	2027-01-02 07:00:22.494577846 +0000
+@@ -264,6 +264,7 @@
+ 
+ 
+ from .fp8_input import FP8_INPUT, forward_mxfp8_rows, takes_mxfp8_rows  # noqa: E402
++from .ffn_rows import FFN_ROWS, FFN_ROWS_CHECK, compare, fill_full_ffn, forward_ffn_rows, takes_ffn_rows  # noqa: E402
+ from .row_attention import ROW_ATTENTION, fill_full_heads, forward_rows, row_step  # noqa: E402
+ 
+ 
+@@ -480,6 +481,7 @@
+                     early = self.mlp.start_early(router_input, down_input, mixer_output)
+                 mixer_output = tensor_model_parallel_all_reduce(mixer_output)
+ 
++        ffn_rows = gather is not None and self.experts_early in (1, 3) and takes_ffn_rows(self.mlp, num_tokens)
+         connection = self.attention_wide_residual
+         update = (
+             maybe_scatter_sublayer(self.self_attn, mixer_output, scatter)
+@@ -516,14 +518,27 @@
+             if gather is not None:
+                 normed_ffn = stored_normed(ffn_result)
+                 ffn_input: torch.Tensor | QuantizedActivation = (
+-                    gather_mxfp8(normed_ffn, num_tokens)
++                    normed_ffn
++                    if ffn_rows
++                    else gather_mxfp8(normed_ffn, num_tokens)
+                     if local is not None and local.mxfp8_ffn
+                     else gather(normed_ffn)
+                 )
+             else:
+                 ffn_input = ffn_result[1]
+             connection = self.ffn_wide_residual
+-            if isinstance(self.mlp, MistralLatentMoE):
++            if ffn_rows:
++                assert early is not None and scatter is not None and gather is not None
++                update = forward_ffn_rows(self.mlp, normed_ffn, early)
++                if FFN_ROWS_CHECK:
++                    from vllm.distributed import get_tensor_model_parallel_rank
++
++                    shortcut = stored_normed(block_input[1])
++                    _, usual = self.mlp(gather(normed_ffn), shortcut, shortcut, scatter=scatter, gather_routed=gather)
++                    rows = normed_ffn.shape[0]
++                    own = min(rows, num_tokens - rows * get_tensor_model_parallel_rank())
++                    compare(update, scatter(usual), own)
++            elif isinstance(self.mlp, MistralLatentMoE):
+                 use_local_moe = (
+                     gather is not None and local is not None and local.local_moe
+                 )
+@@ -1037,7 +1052,9 @@
+             self._prepare_weights(weights),
+             mapper=self._packed_weights_mapper(),
+         )
+-        return loaded | fill_full_heads(self) if ROW_ATTENTION else loaded
++        if ROW_ATTENTION:
++            loaded = loaded | fill_full_heads(self)
++        return loaded | fill_full_ffn(self) if FFN_ROWS else loaded
+ 
+ 
+ @MULTIMODAL_REGISTRY.register_processor(
+diff --color -ruN -x __pycache__ a/vllm/models/mistral/mistral_large5/nvidia/moe.py b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py	2027-01-02 07:00:22.246579109 +0000
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py	2027-01-02 07:00:22.493577851 +0000
+@@ -494,6 +494,18 @@
+             prefix=f"{prefix}.shared_experts",
+             reduce_results=reduce_results and not self.up_sharded,
+         )
++        from .ffn_rows import FFN_ROWS, FullFFN
++
++        self.full_ffn = None
++        if FFN_ROWS and uses_wide_residual and self._overlap_shared_experts:  # not the draft layer: it never shares rows out
++            self.full_ffn = FullFFN(
++                hidden_size=hidden_size,
++                intermediate_size=config.moe_intermediate_size * num_shared,
++                latent_size=latent_size,
++                quant_config=quant_config,
++                up_quant_config=_latent_quant_config(quant_config, "UP"),
++                prefix=prefix,
++            )
+         if self._overlap_shared_experts:
+             dev_idx = torch.cuda.current_device()
+             _OVERLAP_SHARED_REG[id(self)] = (

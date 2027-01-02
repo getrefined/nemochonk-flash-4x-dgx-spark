@@ -20,7 +20,7 @@ esac
 
 export IMAGE=${IMAGE:-spark-m5f:s23}
 export MAX_MODEL_LEN=${MAX_MODEL_LEN:-1048576}
-export KV_GIB=${KV_GIB:-16}
+export KV_GIB=${KV_GIB:-12}
 export MAX_SEQS=${MAX_SEQS:-16}
 export MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-16384}
 export MOE_BACKEND=${MOE_BACKEND:-b12x}
@@ -70,6 +70,10 @@ FAST_ENV+=" -e VLLM_ML5_SP_ROWS=${SHARE_ROWS:-512} -e VLLM_ML5_EXPERTS_EARLY=${E
 if [ "${DRAFT_WORDS:-4}" -gt 0 ]; then
   FAST_ENV+=" -e VLLM_ML5_DRAFT_WORDS=/opt/spark-m5f/draft-words.bin -e VLLM_ML5_DRAFT_WORDS_BITS=4 -e VLLM_ML5_DRAFT_WORDS_MAX_M=${DRAFT_WORDS:-4} -e VLLM_ML5_MTP_DRAFT_LMHEAD_BITS=0"
 fi
+# 0142: in prompt steps the recurrent layers take their input already rounded to 8 bits, so their faster kernel can be used. FP8_INPUT=0 switches it off.
+FAST_ENV+=" -e VLLM_ML5_FP8_INPUT=${FP8_INPUT:-1}"
+# 0143: in shared-out prompts, each Spark takes its own rows through the shared experts (3.2 to 3.6 GiB a Spark, hence KV_GIB 12). It needs SHARE_ROWS. FFN_ROWS=0 switches it off.
+[ "${SHARE_ROWS:-512}" -eq 0 ] || FAST_ENV+=" -e VLLM_ML5_FFN_ROWS=${FFN_ROWS:-1}"
 [ "$COPY_DRAFTS" -eq 0 ] || FAST_ENV+=" -e VLLM_ML5_COPY_DRAFTS=$COPY_DRAFTS -e VLLM_ML5_COPY_MATCH=${COPY_MATCH:-16}"
 # 0129 and 0130, for tool calls and JSON output; 0 switches one off.
 FAST_ENV+=" -e VLLM_GRAMMAR_MAX_BLANKS=${MAX_BLANKS:-16} -e VLLM_QUOTE_TWINS=${QUOTE_TWINS:-0.01}"
