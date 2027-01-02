@@ -1,0 +1,59 @@
+# Ours. A tool call must name one of the request's tools, also when no tool is marked strict (VLLM_TOOL_NAMES=1, the default; 0 is off).
+# mistral-common 1.13.1 otherwise accepts any text as a name, which only the [ARGS] token ends. A call that starts as `write": {` was then
+# taken as one endless name: the whole file followed, and the reply was not allowed to stop. Arguments are checked no more strictly than before.
+--- a/vllm/parser/mistral.py
++++ b/vllm/parser/mistral.py
+@@ -3,6 +3,7 @@
+ 
+ from __future__ import annotations
+ 
++import dataclasses
+ import functools
+ import json
+ import os
+@@ -56,6 +57,34 @@
+ 
+ logger = init_logger(__name__)
+ 
++
++def _grammar_with_tool_names(
++    factory: Any, request: MistralChatCompletionRequest, template: str
++) -> str | None:
++    """`get_grammar_for_chat_request`, but a tool call must name one of the request's tools.
++
++    Without a strict tool, mistral-common lets a name be any text, and only the [ARGS] token ends it. A call that
++    starts as `write": {` then counts as a name to its last character, and the reply is never allowed to end.
++    """
++    if os.environ.get("VLLM_TOOL_NAMES", "1") != "1":
++        return factory.get_grammar_for_chat_request(request=request, template=template)
++    from mistral_common.guidance.grammar_factory import _get_grammar_spec
++
++    spec = _get_grammar_spec(request=request)
++    if spec is None:
++        return None
++    if spec.tools:
++        spec = dataclasses.replace(spec, force_tool_names=True)
++    return factory._render(
++        template=template,
++        mode=spec.mode,
++        tools=spec.tools,
++        json_schema=spec.json_schema,
++        parallel_tool_calls=spec.parallel_tool_calls,
++        json_only=spec.json_only,
++        force_tool_names=spec.force_tool_names,
++    )
++
+ _ALPHANUMERIC = ascii_letters + digits
+ 
+ # Special token strings as emitted/decoded by MistralTokenizer.
+@@ -455,8 +484,8 @@
+                 ),
+                 response_format=response_format,
+             )
+-            lark_grammar = grammar_factory.get_grammar_for_chat_request(
+-                request=mistral_request, template=template
++            lark_grammar = _grammar_with_tool_names(
++                grammar_factory, mistral_request, template
+             )
+         except (ValidationError, InvalidRequestException) as e:
+             raise VLLMValidationError(str(e)) from e

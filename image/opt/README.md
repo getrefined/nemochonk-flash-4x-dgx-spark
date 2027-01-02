@@ -62,6 +62,7 @@ Face (revision `179060d3`, Apache-2.0), which keeps the numbering.
 | 0141 | Ours, on top of 0140: the draft head scores a list of 65,536 common tokens instead of all 262,144, for up to 4 rows. Only the guesses are limited: the main model still picks from every token. Needs `draft-words.bin`, which the build copies in. |
 | 0142 | Ours, on top of 0141: in prompt steps the recurrent layers take their input already rounded to 8 bits, as their kernel reads it anyway, so a faster kernel can be used. No extra memory. |
 | 0143 | Ours, on top of 0142: in shared-out prompts of 1,024 rows or more a Spark, each Spark takes its own rows through the whole shared experts and the latent up-projection, which saves an exchange a layer. Needs 3.2 to 3.6 GiB a Spark. |
+| 0144 | Ours: a tool call must name one of the request's tools, also when no tool is marked `strict`. Before, any text counted as a name until the `[ARGS]` token, so a call that began as `write": {` became one endless name and the reply could not stop. Requests with tools only; `VLLM_TOOL_NAMES=0` switches it off. |
 
 Build `s8` with the vendored `b12x` at `84fa0d61`: `B12X=84fa0d61 deploy/build-opt.sh "0102 0004 0005 0006 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204 0106 0107 0108 0109 0110 0111 0112 0113 0114 0115 0116" spark-m5f:s8`.
 
@@ -99,3 +100,6 @@ Build `s23` with the `s22` list plus `0139 0140`, tagged `spark-m5f:s23`. In ful
 
 Build `s25` (the default of `deploy/serve-fast.sh`) with the `s23` list plus `0141 0142 0143`, tagged `spark-m5f:s25`. In full:
 `B12X=84fa0d61 deploy/build-opt.sh "0102 0004 0005 0006 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204 0106 0107 0108 0109 0110 0111 0112 0113 0114 0115 0116 0117 0118 0119 0120 0121 0122 0123 0124 0125 0126 0127 0128 0129 0130 0131 0132 0133 0134 0135 0136 0137 0138 0139 0140 0141 0142 0143" spark-m5f:s25`.
+
+Build `s25.1` with the `s25` list plus `0144`, tagged `spark-m5f:s25.1`. In full:
+`B12X=84fa0d61 deploy/build-opt.sh "0102 0004 0005 0006 0008 0009 0010 0013 0011 0103 0104 0105 0201 0202 0204 0106 0107 0108 0109 0110 0111 0112 0113 0114 0115 0116 0117 0118 0119 0120 0121 0122 0123 0124 0125 0126 0127 0128 0129 0130 0131 0132 0133 0134 0135 0136 0137 0138 0139 0140 0141 0142 0143 0144" spark-m5f:s25.1`..
